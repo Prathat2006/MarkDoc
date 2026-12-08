@@ -28,6 +28,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 const SESSION_COOKIE: &str = "mdtodocx_session";
 const SESSION_TTL_SECONDS: i64 = 60 * 60 * 24 * 14;
+const SESSION_MAX_TTL_SECONDS: i64 = 60 * 60 * 24 * 90;
 const PBKDF2_ROUNDS: u32 = 310_000;
 
 #[tauri::command]
@@ -136,7 +137,35 @@ struct Note {
     markdown: String,
     created_at: String,
     updated_at: String,
+    starred: bool,
+    folder_id: Option<i64>,
+    last_opened_at: Option<String>,
 }
+
+#[derive(Serialize)]
+struct Folder {
+    id: i64,
+    user_id: i64,
+    name: String,
+    parent_id: Option<i64>,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct FolderRequest {
+    name: String,
+    parent_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct StarRequest { starred: bool }
+
+#[derive(Deserialize)]
+struct FolderAssignment { folder_id: Option<i64> }
+
+#[derive(Deserialize)]
+struct SettingsRequest { settings: serde_json::Value }
 
 fn now() -> i64 {
     SystemTime::now()
@@ -164,7 +193,13 @@ fn database(path: &FsPath) -> rusqlite::Result<Connection> {
              id_hash TEXT PRIMARY KEY,
              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
              created_at INTEGER NOT NULL,
-             expires_at INTEGER NOT NULL
+             expires_at INTEGER NOT NULL,
+             absolute_expires_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS user_preferences (
+             user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+             settings_json TEXT NOT NULL DEFAULT '{}',
+             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
          );
          CREATE TABLE IF NOT EXISTS notes (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -172,8 +207,48 @@ fn database(path: &FsPath) -> rusqlite::Result<Connection> {
              title TEXT NOT NULL,
              markdown TEXT NOT NULL DEFAULT '',
              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+             starred INTEGER NOT NULL DEFAULT 0,
+             folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+             last_opened_at TEXT
+         );
+         CREATE TABLE IF NOT EXISTS folders (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             name TEXT NOT NULL,
+             parent_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-         );",
+         );
+         ",
+    )?;
+    let mut session_columns = connection.prepare("PRAGMA table_info(sessions)")?;
+    let session_column_names = session_columns.query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(session_columns);
+    if !session_column_names.iter().any(|column| column == "absolute_expires_at") {
+        connection.execute("ALTER TABLE sessions ADD COLUMN absolute_expires_at INTEGER", [])?;
+        connection.execute(
+            "UPDATE sessions SET absolute_expires_at = created_at + ?1 WHERE absolute_expires_at IS NULL",
+            [SESSION_MAX_TTL_SECONDS],
+        )?;
+    }
+    let mut columns = connection.prepare("PRAGMA table_info(notes)")?;
+    let existing = columns.query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(columns);
+    if !existing.iter().any(|column| column == "starred") {
+        connection.execute("ALTER TABLE notes ADD COLUMN starred INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    if !existing.iter().any(|column| column == "folder_id") {
+        connection.execute("ALTER TABLE notes ADD COLUMN folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL", [])?;
+    }
+    if !existing.iter().any(|column| column == "last_opened_at") {
+        connection.execute("ALTER TABLE notes ADD COLUMN last_opened_at TEXT", [])?;
+    }
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_notes_user_folder ON notes(user_id, folder_id);
+         CREATE INDEX IF NOT EXISTS idx_folders_user_parent ON folders(user_id, parent_id);",
     )?;
     Ok(connection)
 }
@@ -294,12 +369,13 @@ fn create_session(connection: &Connection, user_id: i64) -> rusqlite::Result<Str
     OsRng.fill_bytes(&mut bytes);
     let token = URL_SAFE_NO_PAD.encode(bytes);
     connection.execute(
-        "INSERT INTO sessions (id_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO sessions (id_hash, user_id, created_at, expires_at, absolute_expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             session_hash(&token),
             user_id,
             now(),
-            now() + SESSION_TTL_SECONDS
+            now() + SESSION_TTL_SECONDS,
+            now() + SESSION_MAX_TTL_SECONDS
         ],
     )?;
     Ok(token)
@@ -318,34 +394,38 @@ fn current_user(connection: &Connection, headers: &HeaderMap) -> Result<User, Re
     let Some(token) = session_cookie(headers) else {
         return Err(json_error(StatusCode::UNAUTHORIZED, "Please log in"));
     };
+    let current_time = now();
     let user = connection
         .query_row(
-            "SELECT u.id, COALESCE(u.email, u.username), u.is_admin, u.is_blocked
+            "SELECT u.id, COALESCE(u.email, u.username), u.is_admin, u.is_blocked, s.absolute_expires_at
              FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.id_hash = ?1 AND s.expires_at > ?2",
-            params![session_hash(&token), now()],
+             WHERE s.id_hash = ?1 AND s.expires_at > ?2 AND s.absolute_expires_at > ?2",
+            params![session_hash(&token), current_time],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, bool>(2)?,
                     row.get::<_, bool>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             },
         )
         .optional()
         .map_err(|error| json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     match user {
-        Some((_, _, _, true)) | None => Err(json_error(
+        Some((_, _, _, true, _)) | None => Err(json_error(
             StatusCode::UNAUTHORIZED,
             "Session is invalid or the account is blocked",
         )),
-        Some((id, email, is_admin, false)) => Ok(User {
-            id,
-            username: email.clone(),
-            email,
-            is_admin,
-        }),
+        Some((id, email, is_admin, false, absolute_expires_at)) => {
+            let expires_at = (current_time + SESSION_TTL_SECONDS).min(absolute_expires_at);
+            connection.execute(
+                "UPDATE sessions SET expires_at = ?1 WHERE id_hash = ?2",
+                params![expires_at, session_hash(&token)],
+            ).map_err(|error| json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            Ok(User { id, username: email.clone(), email, is_admin })
+        }
     }
 }
 
@@ -370,7 +450,11 @@ async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response 
         Err(response) => return response,
     };
     match current_user(&connection, &headers) {
-        Ok(user) => Json(user).into_response(),
+        Ok(user) => {
+            let mut response = Json(user).into_response();
+            if let Some(token) = session_cookie(&headers) { set_session_cookie(&mut response, &token); }
+            response
+        }
         Err(response) => response,
     }
 }
@@ -572,7 +656,7 @@ async fn list_notes(State(state): State<AppState>, headers: HeaderMap) -> Respon
         Err(response) => return response,
     };
     let mut statement = match connection.prepare(
-        "SELECT id, user_id, title, markdown, created_at, updated_at
+        "SELECT id, user_id, title, markdown, created_at, updated_at, starred, folder_id, last_opened_at
          FROM notes WHERE user_id = ?1 ORDER BY updated_at DESC, id DESC",
     ) {
         Ok(statement) => statement,
@@ -586,6 +670,9 @@ async fn list_notes(State(state): State<AppState>, headers: HeaderMap) -> Respon
             markdown: row.get(3)?,
             created_at: row.get(4)?,
             updated_at: row.get(5)?,
+            starred: row.get::<_, i64>(6)? != 0,
+            folder_id: row.get(7)?,
+            last_opened_at: row.get(8)?,
         })
     }) {
         Ok(rows) => rows,
@@ -675,7 +762,7 @@ async fn update_note(
 
 fn note_by_id(connection: &Connection, note_id: i64, user_id: i64) -> Response {
     match connection.query_row(
-        "SELECT id, user_id, title, markdown, created_at, updated_at FROM notes WHERE id = ?1 AND user_id = ?2",
+        "SELECT id, user_id, title, markdown, created_at, updated_at, starred, folder_id, last_opened_at FROM notes WHERE id = ?1 AND user_id = ?2",
         params![note_id, user_id],
         |row| {
             Ok(Note {
@@ -685,6 +772,9 @@ fn note_by_id(connection: &Connection, note_id: i64, user_id: i64) -> Response {
                 markdown: row.get(3)?,
                 created_at: row.get(4)?,
                 updated_at: row.get(5)?,
+                starred: row.get::<_, i64>(6)? != 0,
+                folder_id: row.get(7)?,
+                last_opened_at: row.get(8)?,
             })
         },
     ) {
@@ -716,6 +806,100 @@ async fn delete_note(
     }
 }
 
+async fn list_folders(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let connection = match open_database(&state) { Ok(value) => value, Err(response) => return response };
+    let user = match current_user(&connection, &headers) { Ok(value) => value, Err(response) => return response };
+    let mut statement = match connection.prepare("SELECT id,user_id,name,parent_id,created_at,updated_at FROM folders WHERE user_id=?1 ORDER BY name COLLATE NOCASE,id") {
+        Ok(value) => value, Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let rows = match statement.query_map([user.id], |row| Ok(Folder {
+        id: row.get(0)?, user_id: row.get(1)?, name: row.get(2)?, parent_id: row.get(3)?, created_at: row.get(4)?, updated_at: row.get(5)?,
+    })) { Ok(value) => value, Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()) };
+    let mut folders = Vec::new();
+    for row in rows { match row { Ok(folder) => folders.push(folder), Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()) } }
+    Json(folders).into_response()
+}
+
+fn valid_folder_parent(connection: &Connection, user_id: i64, folder_id: Option<i64>, parent_id: Option<i64>) -> Result<(), Response> {
+    let Some(parent) = parent_id else { return Ok(()) };
+    let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)", params![parent,user_id], |row| row.get(0)).unwrap_or(false);
+    if !exists { return Err(json_error(StatusCode::NOT_FOUND, "Parent folder not found")); }
+    if let Some(folder) = folder_id {
+        let cycle: bool = connection.query_row(
+            "WITH RECURSIVE tree(id) AS (SELECT id FROM folders WHERE id=?1 AND user_id=?2 UNION ALL SELECT f.id FROM folders f JOIN tree t ON f.parent_id=t.id WHERE f.user_id=?2) SELECT EXISTS(SELECT 1 FROM tree WHERE id=?3)",
+            params![folder,user_id,parent], |row| row.get(0),
+        ).unwrap_or(false);
+        if cycle { return Err(json_error(StatusCode::BAD_REQUEST, "A folder cannot be moved inside itself")); }
+    }
+    Ok(())
+}
+
+async fn create_folder(State(state): State<AppState>, headers: HeaderMap, Json(payload): Json<FolderRequest>) -> Response {
+    let connection = match open_database(&state) { Ok(value) => value, Err(response) => return response };
+    let user = match current_user(&connection, &headers) { Ok(value) => value, Err(response) => return response };
+    let name = payload.name.trim();
+    if name.is_empty() || name.chars().count() > 80 { return json_error(StatusCode::UNPROCESSABLE_ENTITY, "Folder name must be 1 to 80 characters"); }
+    if let Err(response) = valid_folder_parent(&connection,user.id,None,payload.parent_id) { return response; }
+    let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE user_id=?1 AND parent_id IS ?2 AND name=?3 COLLATE NOCASE)", params![user.id,payload.parent_id,name], |row| row.get(0)).unwrap_or(false);
+    if duplicate { return json_error(StatusCode::CONFLICT, "A folder with that name already exists here"); }
+    if let Err(error) = connection.execute("INSERT INTO folders(user_id,name,parent_id) VALUES(?1,?2,?3)", params![user.id,name,payload.parent_id]) { return json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()); }
+    folder_by_id(&connection,connection.last_insert_rowid(),user.id)
+}
+
+fn folder_by_id(connection: &Connection, id: i64, user_id: i64) -> Response {
+    match connection.query_row("SELECT id,user_id,name,parent_id,created_at,updated_at FROM folders WHERE id=?1 AND user_id=?2",params![id,user_id],|row| Ok(Folder { id:row.get(0)?,user_id:row.get(1)?,name:row.get(2)?,parent_id:row.get(3)?,created_at:row.get(4)?,updated_at:row.get(5)? })) {
+        Ok(folder) => Json(folder).into_response(), Err(error) => json_error(StatusCode::NOT_FOUND,error.to_string()),
+    }
+}
+
+async fn update_folder(State(state): State<AppState>, Path(id): Path<i64>, headers: HeaderMap, Json(payload): Json<FolderRequest>) -> Response {
+    let connection = match open_database(&state) { Ok(value) => value, Err(response) => return response };
+    let user = match current_user(&connection,&headers) { Ok(value) => value, Err(response) => return response };
+    let name=payload.name.trim();
+    if name.is_empty() || name.chars().count()>80 { return json_error(StatusCode::UNPROCESSABLE_ENTITY,"Folder name must be 1 to 80 characters"); }
+    let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)",params![id,user.id],|row|row.get(0)).unwrap_or(false);
+    if !exists { return json_error(StatusCode::NOT_FOUND,"Folder not found"); }
+    if let Err(response)=valid_folder_parent(&connection,user.id,Some(id),payload.parent_id) { return response; }
+    let duplicate: bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE user_id=?1 AND id<>?2 AND parent_id IS ?3 AND name=?4 COLLATE NOCASE)",params![user.id,id,payload.parent_id,name],|row|row.get(0)).unwrap_or(false);
+    if duplicate { return json_error(StatusCode::CONFLICT,"A folder with that name already exists here"); }
+    match connection.execute("UPDATE folders SET name=?1,parent_id=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND user_id=?4",params![name,payload.parent_id,id,user.id]) { Ok(_) => folder_by_id(&connection,id,user.id), Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()) }
+}
+
+async fn delete_folder(State(state): State<AppState>, Path(id): Path<i64>, headers: HeaderMap) -> Response {
+    let mut connection=match open_database(&state){Ok(value)=>value,Err(response)=>return response};
+    let user=match current_user(&connection,&headers){Ok(value)=>value,Err(response)=>return response};
+    let exists: bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)",params![id,user.id],|row|row.get(0)).unwrap_or(false);
+    if !exists { return json_error(StatusCode::NOT_FOUND,"Folder not found"); }
+    let transaction=match connection.transaction(){Ok(value)=>value,Err(error)=>return json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())};
+    let delete_notes=transaction.execute(
+        "WITH RECURSIVE folder_tree(id) AS (SELECT id FROM folders WHERE id=?1 AND user_id=?2 UNION ALL SELECT child.id FROM folders child JOIN folder_tree parent ON child.parent_id=parent.id WHERE child.user_id=?2) DELETE FROM notes WHERE user_id=?2 AND folder_id IN (SELECT id FROM folder_tree)",
+        params![id,user.id],
+    );
+    if let Err(error)=delete_notes { return json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()); }
+    let delete_folders=transaction.execute(
+        "WITH RECURSIVE folder_tree(id) AS (SELECT id FROM folders WHERE id=?1 AND user_id=?2 UNION ALL SELECT child.id FROM folders child JOIN folder_tree parent ON child.parent_id=parent.id WHERE child.user_id=?2) DELETE FROM folders WHERE user_id=?2 AND id IN (SELECT id FROM folder_tree)",
+        params![id,user.id],
+    );
+    if let Err(error)=delete_folders { return json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()); }
+    match transaction.commit(){Ok(())=>Json(serde_json::json!({"status":"deleted"})).into_response(),Err(error)=>json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
+}
+
+async fn set_note_star(State(state): State<AppState>, Path(id): Path<i64>, headers: HeaderMap, Json(payload): Json<StarRequest>) -> Response {
+    let connection=match open_database(&state){Ok(value)=>value,Err(response)=>return response}; let user=match current_user(&connection,&headers){Ok(value)=>value,Err(response)=>return response};
+    match connection.execute("UPDATE notes SET starred=?1 WHERE id=?2 AND user_id=?3",params![payload.starred as i64,id,user.id]){Ok(0)=>json_error(StatusCode::NOT_FOUND,"Note not found"),Ok(_)=>note_by_id(&connection,id,user.id),Err(error)=>json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
+}
+
+async fn set_note_folder(State(state): State<AppState>, Path(id): Path<i64>, headers: HeaderMap, Json(payload): Json<FolderAssignment>) -> Response {
+    let connection=match open_database(&state){Ok(value)=>value,Err(response)=>return response}; let user=match current_user(&connection,&headers){Ok(value)=>value,Err(response)=>return response};
+    if let Some(folder)=payload.folder_id { let exists:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)",params![folder,user.id],|row|row.get(0)).unwrap_or(false); if !exists{return json_error(StatusCode::NOT_FOUND,"Folder not found");} }
+    match connection.execute("UPDATE notes SET folder_id=?1 WHERE id=?2 AND user_id=?3",params![payload.folder_id,id,user.id]){Ok(0)=>json_error(StatusCode::NOT_FOUND,"Note not found"),Ok(_)=>note_by_id(&connection,id,user.id),Err(error)=>json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
+}
+
+async fn mark_note_open(State(state): State<AppState>, Path(id): Path<i64>, headers: HeaderMap) -> Response {
+    let connection=match open_database(&state){Ok(value)=>value,Err(response)=>return response}; let user=match current_user(&connection,&headers){Ok(value)=>value,Err(response)=>return response};
+    match connection.execute("UPDATE notes SET last_opened_at=CURRENT_TIMESTAMP WHERE id=?1 AND user_id=?2",params![id,user.id]){Ok(0)=>json_error(StatusCode::NOT_FOUND,"Note not found"),Ok(_)=>Json(serde_json::json!({"status":"opened"})).into_response(),Err(error)=>json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
+}
+
 async fn reference_styles(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let connection = match open_database(&state) {
         Ok(connection) => connection,
@@ -744,6 +928,84 @@ async fn reference_styles(State(state): State<AppState>, headers: HeaderMap) -> 
         "styles": styles.iter().map(|id| serde_json::json!({ "id": id, "name": id })).collect::<Vec<_>>()
     }))
     .into_response()
+}
+
+fn default_user_settings() -> serde_json::Value {
+    serde_json::json!({
+        "quick_reference_styles": ["Default", "Quad", "round"],
+        "equation_studio_enabled": true,
+        "line_numbers_enabled": false,
+        "new_note_base": "Notes",
+        "new_note_numbering": true,
+        "new_note_joiner": "-",
+        "autosave_enabled": false,
+        "autosave_interval_seconds": 10,
+        "layout_mode": "auto"
+    })
+}
+
+fn normalize_user_settings(value: serde_json::Value) -> serde_json::Value {
+    let mut settings = default_user_settings();
+    if let (Some(target), Some(source)) = (settings.as_object_mut(), value.as_object()) {
+        for key in ["quick_reference_styles", "equation_studio_enabled", "line_numbers_enabled", "new_note_base", "new_note_numbering", "new_note_joiner", "autosave_enabled", "autosave_interval_seconds", "layout_mode"] {
+            if let Some(value) = source.get(key) { target.insert(key.to_owned(), value.clone()); }
+        }
+    }
+    let requested = settings.get("quick_reference_styles").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    let mut styles = Vec::new();
+    for style in requested.iter().filter_map(serde_json::Value::as_str) {
+        if !styles.iter().any(|existing: &String| existing == style) && styles.len() < 6 { styles.push(style.to_owned()); }
+    }
+    if styles.is_empty() { styles = vec!["Default".to_owned(), "Quad".to_owned(), "round".to_owned()]; }
+    settings["quick_reference_styles"] = serde_json::json!(styles);
+    for key in ["equation_studio_enabled", "line_numbers_enabled", "new_note_numbering", "autosave_enabled"] {
+        if !settings.get(key).is_some_and(serde_json::Value::is_boolean) {
+            settings[key] = default_user_settings()[key].clone();
+        }
+    }
+    for (key, fallback, limit) in [("new_note_base", "Notes", 60), ("new_note_joiner", "-", 4)] {
+        let value = settings.get(key).and_then(serde_json::Value::as_str).unwrap_or(fallback);
+        let clean = value.chars().filter(|character| !character.is_control() && !matches!(*character, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).take(limit).collect::<String>();
+        settings[key] = serde_json::Value::String(if key == "new_note_base" && clean.trim().is_empty() { fallback.to_owned() } else { clean });
+    }
+    let interval = settings.get("autosave_interval_seconds").and_then(serde_json::Value::as_i64).unwrap_or(10).clamp(5, 3600);
+    settings["autosave_interval_seconds"] = serde_json::json!(interval);
+    if !matches!(settings.get("layout_mode").and_then(serde_json::Value::as_str), Some("auto" | "one" | "two")) {
+        settings["layout_mode"] = serde_json::json!("auto");
+    }
+    settings
+}
+
+async fn get_user_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let connection = match open_database(&state) { Ok(value) => value, Err(response) => return response };
+    let user = match current_user(&connection, &headers) { Ok(value) => value, Err(response) => return response };
+    let stored = match connection.query_row(
+        "SELECT settings_json FROM user_preferences WHERE user_id=?1", [user.id], |row| row.get::<_, String>(0)
+    ).optional() {
+        Ok(value) => value,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let settings = normalize_user_settings(stored.and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+        .filter(serde_json::Value::is_object).unwrap_or_else(default_user_settings));
+    Json(serde_json::json!({"settings": settings})).into_response()
+}
+
+async fn update_user_settings(State(state): State<AppState>, headers: HeaderMap, Json(payload): Json<SettingsRequest>) -> Response {
+    if !payload.settings.is_object() { return json_error(StatusCode::UNPROCESSABLE_ENTITY, "Settings must be an object"); }
+    let connection = match open_database(&state) { Ok(value) => value, Err(response) => return response };
+    let user = match current_user(&connection, &headers) { Ok(value) => value, Err(response) => return response };
+    let settings = normalize_user_settings(payload.settings);
+    let serialized = match serde_json::to_string(&settings) {
+        Ok(value) => value,
+        Err(error) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
+    };
+    match connection.execute(
+        "INSERT INTO user_preferences (user_id, settings_json, updated_at) VALUES (?1, ?2, CURRENT_TIMESTAMP) ON CONFLICT(user_id) DO UPDATE SET settings_json=excluded.settings_json, updated_at=CURRENT_TIMESTAMP",
+        params![user.id, serialized],
+    ) {
+        Ok(_) => Json(serde_json::json!({"settings": settings})).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
 async fn admin_users(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1002,7 +1264,13 @@ fn api_router(state: AppState) -> Router {
         )
         .route("/api/notes", get(list_notes).post(create_note))
         .route("/api/notes/{note_id}", put(update_note).delete(delete_note))
+        .route("/api/notes/{note_id}/star", patch(set_note_star))
+        .route("/api/notes/{note_id}/folder", patch(set_note_folder))
+        .route("/api/notes/{note_id}/open", post(mark_note_open))
+        .route("/api/folders", get(list_folders).post(create_folder))
+        .route("/api/folders/{folder_id}", put(update_folder).delete(delete_folder))
         .route("/api/reference-styles", get(reference_styles))
+        .route("/api/settings", get(get_user_settings).put(update_user_settings))
         .route("/api/render-tikz", post(render_tikz_preview))
         .route("/api/export", post(export_document))
         .with_state(state.clone());

@@ -1,0 +1,222 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { MdAdd, MdAdminPanelSettings, MdDarkMode, MdExpandMore, MdKeyboardArrowRight, MdLightMode, MdLogout, MdOutlineDescription, MdOutlineFolderOpen, MdPersonOutline, MdSettings, MdTune } from 'react-icons/md'
+import Brand from '../brand/Brand.jsx'
+
+function dateLabel(value) {
+  if (!value) return ''
+  const date = new Date(`${value.replace(' ', 'T')}Z`)
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+}
+
+export default function NotesSidebar({
+  notes, folders, activeNoteId, collapsed, onToggleCollapsed, onNew, onOpen, onDelete,
+  onToggleStar, onMoveNote, onCreateFolder, onRenameFolder, onMoveFolder, onDeleteFolder,
+  user, darkMode, onToggleTheme, onOpenAdmin, onOpenSettings, onSignOut,
+}) {
+  const [view, setView] = useState('all')
+  const [query, setQuery] = useState('')
+  const [expanded, setExpanded] = useState(() => new Set())
+  const [folderMenu, setFolderMenu] = useState(null)
+  const [accountSection, setAccountSection] = useState(null)
+  const [dropTarget, setDropTarget] = useState(null)
+  const folderMenuRef = useRef(null)
+  const initializedFolders = useRef(false)
+
+  useEffect(() => {
+    const expandParents = event => setExpanded(previous => new Set([
+      ...previous,
+      ...(Array.isArray(event.detail) ? event.detail.map(Number) : [Number(event.detail)]),
+    ]))
+    document.addEventListener('mdtodocx-expand-folder', expandParents)
+    return () => document.removeEventListener('mdtodocx-expand-folder', expandParents)
+  }, [])
+
+  useEffect(() => {
+    if (!initializedFolders.current && folders.length) {
+      initializedFolders.current = true
+      setExpanded(new Set(folders.map(folder => Number(folder.id))))
+    }
+  }, [folders])
+
+  useEffect(() => {
+    if (!folderMenu) return undefined
+    const dismiss = event => {
+      if (event.type === 'keydown' && event.key === 'Escape') setFolderMenu(null)
+      if (event.type === 'mousedown' && !folderMenuRef.current?.contains(event.target)) setFolderMenu(null)
+      if (event.type === 'scroll' || event.type === 'resize') setFolderMenu(null)
+    }
+    document.addEventListener('mousedown', dismiss)
+    document.addEventListener('keydown', dismiss)
+    document.addEventListener('scroll', dismiss, true)
+    window.addEventListener('resize', dismiss)
+    return () => {
+      document.removeEventListener('mousedown', dismiss)
+      document.removeEventListener('keydown', dismiss)
+      document.removeEventListener('scroll', dismiss, true)
+      window.removeEventListener('resize', dismiss)
+    }
+  }, [folderMenu])
+
+  const tree = useMemo(() => {
+    const makeTree = (parentId = null) => folders.filter(item => (item.parent_id ?? null) === parentId)
+      .map(item => ({ ...item, children: makeTree(item.id) }))
+    return makeTree()
+  }, [folders])
+
+  const visibleNotes = useMemo(() => {
+    const needle = query.trim().toLocaleLowerCase()
+    let result = notes.filter(note => {
+      if (view === 'starred' && !note.starred) return false
+      return !needle || `${note.title}\n${note.markdown}`.toLocaleLowerCase().includes(needle)
+    })
+    if (view === 'recent') result = [...result].sort((a, b) => (b.last_opened_at || b.updated_at || '').localeCompare(a.last_opened_at || a.updated_at || ''))
+    return result
+  }, [notes, query, view])
+
+  function openFolderMenu(event, folder) {
+    event.stopPropagation()
+    const rect = event.currentTarget.getBoundingClientRect()
+    const width = Math.min(220, window.innerWidth - 20)
+    const estimatedHeight = 236
+    const left = Math.max(10, Math.min(rect.right - width, window.innerWidth - width - 10))
+    const below = rect.bottom + 6
+    const top = below + estimatedHeight <= window.innerHeight - 10 ? below : Math.max(10, rect.top - estimatedHeight - 6)
+    setFolderMenu({ folder, top, left })
+  }
+
+  function folderLabel(folderId) {
+    const names = []
+    let folder = folders.find(item => Number(item.id) === Number(folderId))
+    while (folder) {
+      names.unshift(folder.name)
+      folder = folder.parent_id == null ? null : folders.find(item => Number(item.id) === Number(folder.parent_id))
+    }
+    return names.join(' / ')
+  }
+
+  function toggleFolder(id) {
+    setExpanded(previous => {
+      const next = new Set(previous)
+      if (next.has(Number(id))) next.delete(Number(id))
+      else next.add(Number(id))
+      return next
+    })
+  }
+
+  function renderNote(item, depth = 0) {
+    return <div className={`side-item ${Number(activeNoteId) === Number(item.id) ? 'selected' : ''}`} style={{ '--note-depth': depth }} key={item.id}>
+      <button className="side-open" draggable onDragStart={event => {
+        event.dataTransfer.effectAllowed = 'move'
+        event.dataTransfer.setData('application/x-markdoc-note', String(item.id))
+        event.dataTransfer.setData('text/plain', String(item.id))
+      }} onDragEnd={() => setDropTarget(null)} onClick={() => onOpen(item)}>
+        <strong>{item.title}</strong><small>{dateLabel(item.updated_at)}</small>
+      </button>
+      <button className={`note-star ${item.starred ? 'is-starred' : ''}`} onClick={() => onToggleStar(item)} title={item.starred ? 'Remove from starred' : 'Add to starred'} aria-label={item.starred ? `Unstar ${item.title}` : `Star ${item.title}`}>{item.starred ? '★' : '☆'}</button>
+      <details className="note-actions"><summary aria-label={`More actions for ${item.title}`}>•••</summary><div className="note-menu">
+        <label>Move to<select value={item.folder_id ?? ''} onChange={event => { onMoveNote(item, event.target.value ? Number(event.target.value) : null); event.currentTarget.closest('details').open = false }}><option value="">General</option>{folders.map(folder => <option key={folder.id} value={folder.id}>{folderLabel(folder.id)}</option>)}</select></label>
+        <button className="danger-action" onClick={event => { event.currentTarget.closest('details').open = false; onDelete(event, item.id) }}>Delete note</button>
+      </div></details>
+    </div>
+  }
+
+  function renderFolder(folder, depth = 0) {
+    const isExpanded = expanded.has(Number(folder.id))
+    const directNotes = visibleNotes.filter(note => Number(note.folder_id) === Number(folder.id))
+    return <div className="folder-tree-node" key={folder.id}>
+      <div className="folder-row" style={{ '--folder-depth': depth }}>
+        <button className={`folder-select ${dropTarget === `folder-${folder.id}` ? 'drag-over' : ''}`} onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(`folder-${folder.id}`) }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget(null) }} onDrop={event => {
+          event.preventDefault()
+          const noteId = Number(event.dataTransfer.getData('application/x-markdoc-note') || event.dataTransfer.getData('text/plain'))
+          const note = notes.find(item => Number(item.id) === noteId)
+          if (note && Number(note.folder_id) !== Number(folder.id)) {
+            onMoveNote(note, Number(folder.id))
+            setExpanded(previous => new Set([...previous, Number(folder.id)]))
+          }
+          setDropTarget(null)
+        }} onClick={() => toggleFolder(folder.id)} title={`${isExpanded ? 'Collapse' : 'Expand'} ${folder.name} · Drop a note here to move it`} aria-expanded={isExpanded}>
+          {isExpanded ? <MdExpandMore className="folder-disclosure-icon" aria-hidden="true" /> : <MdKeyboardArrowRight className="folder-disclosure-icon" aria-hidden="true" />}
+          <MdOutlineFolderOpen className="folder-icon" aria-hidden="true" /><span className="folder-name">{folder.name}</span>
+        </button>
+        <button className="folder-menu-trigger" onClick={event => openFolderMenu(event, folder)} aria-label={`More options for ${folder.name}`} aria-haspopup="menu" aria-expanded={folderMenu?.folder.id === folder.id}>•••</button>
+      </div>
+      {isExpanded && <div className="folder-contents">
+        {directNotes.map(item => renderNote(item, depth + 1))}
+        {folder.children.map(child => renderFolder(child, depth + 1))}
+      </div>}
+    </div>
+  }
+
+  const generalNotes = visibleNotes.filter(note => note.folder_id == null)
+
+  function openAccountSection(section) {
+    if (collapsed) onToggleCollapsed()
+    setAccountSection(current => current === section ? null : section)
+  }
+
+  return <>
+    <aside className={`sidebar-combined ${collapsed ? 'is-collapsed' : 'is-expanded'}`}>
+    <div className="sidebar-brand" onClick={onToggleCollapsed} role="button" tabIndex={0} onKeyDown={event => (event.key === 'Enter' || event.key === ' ') && onToggleCollapsed()} title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}><Brand /></div>
+    <nav className="sidebar-rail" aria-label="Sidebar shortcuts">
+      <button className={`rail-button ${!collapsed ? 'active' : ''}`} onClick={onToggleCollapsed} title={collapsed ? 'Open notes sidebar' : 'Close notes sidebar'} aria-label={collapsed ? 'Open notes sidebar' : 'Close notes sidebar'}>
+        <MdOutlineDescription aria-hidden="true" />
+      </button>
+      <button className="rail-button" onClick={() => { setView('all'); if (collapsed) onToggleCollapsed() }} title="Open folders" aria-label="Open folders">
+        <MdOutlineFolderOpen aria-hidden="true" />
+      </button>
+      <button className="rail-button" onClick={onNew} title="New note" aria-label="New note">
+        <MdAdd aria-hidden="true" />
+      </button>
+      <span className="rail-spacer" />
+      <button className="rail-button rail-account-button" onClick={() => openAccountSection('profile')} title="Profile" aria-label="Profile"><MdPersonOutline aria-hidden="true" /></button>
+      <button className="rail-button rail-account-button" onClick={() => openAccountSection('settings')} title="Settings" aria-label="Settings"><MdSettings aria-hidden="true" /></button>
+    </nav>
+    {!collapsed && <div className="sidebar">
+      <div className="sidebar-heading"><strong>Notes <span>{notes.length}</span></strong>
+        <button className="sidebar-collapse" onClick={onToggleCollapsed} title="Hide notes sidebar" aria-label="Hide notes sidebar">‹</button>
+      </div>
+        <button className="new-doc" onClick={onNew}>＋ New note</button>
+        <label className="note-search"><span aria-hidden="true">⌕</span><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search notes…" aria-label="Search notes" /></label>
+        <nav className="notes-nav" aria-label="Note views">
+          <button className={view === 'all' ? 'active' : ''} onClick={() => setView('all')}>▤ <span>All chats</span><small>{notes.length}</small></button>
+          <button className={view === 'recent' ? 'active' : ''} onClick={() => setView('recent')}>◷ <span>Recent</span></button>
+          <button className={view === 'starred' ? 'active' : ''} onClick={() => setView('starred')}>☆ <span>Starred</span></button>
+        </nav>
+        <div className="folder-heading"><span>Folders</span><button onClick={() => onCreateFolder(null)} title="Create folder" aria-label="Create folder">＋</button></div>
+        <div className="sidebar-library">
+          {tree.map(folder => renderFolder(folder))}
+          <section className={`general-section ${dropTarget === 'general' ? 'drag-over' : ''}`} aria-label="General notes" onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget('general') }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget(null) }} onDrop={event => {
+            event.preventDefault()
+            const noteId = Number(event.dataTransfer.getData('application/x-markdoc-note') || event.dataTransfer.getData('text/plain'))
+            const note = notes.find(item => Number(item.id) === noteId)
+            if (note && note.folder_id != null) onMoveNote(note, null)
+            setDropTarget(null)
+          }}>
+            <div className="general-label">General</div>
+            <div className="general-note-list">{generalNotes.map(item => renderNote(item))}</div>
+          </section>
+          {visibleNotes.length === 0 && <p className="empty">{query ? 'No matching notes.' : view === 'starred' ? 'No starred notes yet.' : 'No notes yet.'}</p>}
+        </div>
+        <div className="sidebar-account">
+          <button className={`sidebar-account-row ${accountSection === 'profile' ? 'active' : ''}`} onClick={() => setAccountSection(accountSection === 'profile' ? null : 'profile')}><MdPersonOutline aria-hidden="true" /><span>Profile</span></button>
+          {accountSection === 'profile' && <div className="sidebar-account-panel"><strong>{user.email || user.username}</strong>{user.is_admin && <button onClick={onOpenAdmin}><MdAdminPanelSettings aria-hidden="true" /> Admin</button>}<button onClick={onSignOut}><MdLogout aria-hidden="true" /> Log out</button></div>}
+          <button className={`sidebar-account-row ${accountSection === 'settings' ? 'active' : ''}`} onClick={() => setAccountSection(accountSection === 'settings' ? null : 'settings')}><MdSettings aria-hidden="true" /><span>Settings</span></button>
+          {accountSection === 'settings' && <div className="sidebar-account-panel"><button onClick={onOpenSettings}><MdTune aria-hidden="true" /> Preferences</button><button onClick={onToggleTheme}>{darkMode ? <MdLightMode aria-hidden="true" /> : <MdDarkMode aria-hidden="true" />}{darkMode ? 'Light theme' : 'Dark theme'}</button></div>}
+        </div>
+    </div>}
+    </aside>
+    {folderMenu && createPortal(
+      <div className="folder-menu-popover" ref={folderMenuRef} role="menu" style={{ top: folderMenu.top, left: folderMenu.left }}>
+        <div className="folder-menu-title"><MdOutlineFolderOpen aria-hidden="true" /><span>{folderMenu.folder.name}</span></div>
+        <button role="menuitem" onClick={() => { const folder = folderMenu.folder; setFolderMenu(null); onCreateFolder(folder.id) }}>＋ Add subfolder</button>
+        <button role="menuitem" onClick={() => { const folder = folderMenu.folder; setFolderMenu(null); onRenameFolder(folder) }}>Rename folder</button>
+        <label>Move folder to<select value={folderMenu.folder.parent_id ?? ''} onChange={event => { const parentId = event.target.value ? Number(event.target.value) : null; const folder = folderMenu.folder; setFolderMenu(null); onMoveFolder(folder, parentId) }}>
+          <option value="">Top level</option>{folders.filter(item => item.id !== folderMenu.folder.id).map(item => <option key={item.id} value={item.id}>{folderLabel(item.id)}</option>)}
+        </select></label>
+        <div className="folder-menu-divider" />
+        <button className="danger-action" role="menuitem" onClick={() => { const folder = folderMenu.folder; setFolderMenu(null); onDeleteFolder(folder) }}>Delete folder…</button>
+      </div>, document.body
+    )}
+  </>
+}

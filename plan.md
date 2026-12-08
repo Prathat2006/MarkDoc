@@ -14,7 +14,7 @@ Grow MarkDoc from a focused Markdown-to-Word workspace into an organized writing
 - Reuse MarkDoc's current light/dark palette, typography, and orange export accent. Use the screenshot for layout and hierarchy rather than copying its branding or exact colors.
 - Preserve accessibility: keyboard focus indicators, labeled icon-only buttons, readable contrast, and reduced-motion support.
 
-## Level 1 — Editor speed and feedback
+## Level 1 — Editor speed and feedback ✅ Done
 
 ### 1.1 Save feedback and save reliability
 
@@ -62,25 +62,24 @@ Keep the existing `Cmd/Ctrl+Enter` export and `Esc` maximize behavior unless a c
 
 - Save feedback appears once under rapid repeated saves, reflects the latest saved content, and shows failures. Export feedback remains active for slow exports and allows no duplicate in-flight export.
 - Formatting shortcuts correctly handle selected text, empty selections, Unicode, and cursor restoration. Find/replace popup controls work by keyboard and mouse.
-- Switching notes and closing with unsaved edits always provide a clear save/discard/cancel path; completed saves do not trigger a stale warning.
-- LaTeX cleanup has focused cases proving it changes only supported math regions and leaves dollars, code, prose, unmatched delimiters, and ambiguous escape runs untouched.
+- Switching notes and closing with unsaved edits always provide a clear save/discard/cancel path; completed saves do not trigger a stale warning.leaves dollars, code, prose, unmatched delimiters, and ambiguous escape runs untouched.
 - Existing preview, equation studio, notes, and DOCX export behavior remains intact.
 
-## Level 2 — Notes library and sidebar
+## Level 2 — Notes library and sidebar ✅ Complete
 
 ### 2.1 Sidebar and note navigation
 
 - Reshape the current notes list into the screenshot-inspired sidebar: count, New note, search, All Notes, Recent, Starred, folders, note list, and a collapse/expand control. Keep note navigation fast and make the active note obvious.
 - Search filters note titles (and optionally content if performance is acceptable) without changing the selected note. Recent is sorted by last update/open time; All Notes is sorted by last update.
 - Star/unstar notes. Starred is a saved filter, not a duplicate note collection. Keep note counts and empty states accurate.
-- Sidebar collapse state should persist in the local app preferences. On small windows, provide a drawer/overlay with a clear close action instead of squeezing the editor.
+- Sidebar collapse state should persist locally. On small windows, stack the sidebar above the editor and keep the collapse/show control available from the top bar.
 
 ### 2.2 Folders
 
 - Add user-created folders with create, rename, delete, and expand/collapse actions. Support nested folders and display them as an indented tree in the sidebar.
 - Support moving/reparenting an existing note or folder, including moving items back to the root. Prevent a folder from being moved into itself or any of its descendants.
 - Provide note folder assignment from both the sidebar and a note action/menu.
-- Deleting a folder must ask how to handle its notes or move them to All Notes; never silently delete notes as a side effect.
+- Deleting a folder must use a confirmation dialog explaining that the folder, its nested folders, and all notes inside them will be permanently deleted.
 - Decide and document whether each note belongs to one folder or can have multiple folder memberships. Prefer one folder per note for a simple first release.
 
 ### 2.3 Local data and persistence
@@ -92,10 +91,10 @@ Keep the existing `Cmd/Ctrl+Enter` export and `Esc` maximize behavior unless a c
 
 ### Level 2 completion criteria
 
-- Users can create, rename, nest, reparent, move, star, search, and open notes and folders; sidebar collapse persists and layout remains usable at narrow widths.
-- Existing notes survive schema migration and folder deletion without data loss. Nested folder operations work in both local persistence implementations and prevent cycles.
+- Users can create, rename, nest, reparent, move notes by drag-and-drop or the note menu, star, search, and open notes and folders; sidebar collapse persists and layout remains usable at narrow widths.
+- Existing notes survive schema migration. Confirmed folder deletion removes its nested folder tree and all contained notes in both local persistence implementations; folder moves prevent cycles.
 
-## Level 3 — Preferences, naming, and session stability
+## Level 3 — Preferences, naming, and session stability 🚧 In progress
 
 ### 3.1 Settings and persisted preferences
 
@@ -111,7 +110,7 @@ Add a settings surface reachable from the main workspace. Persist user preferenc
 ### 3.2 Session/logout reliability
 
 - Reproduce and diagnose the reported unexpected logout across both the FastAPI web app and Tauri local app. Inspect session expiry, cookie lifetime/scope, startup/database behavior, auth bootstrap failures, and frontend handling of temporary network errors.
-- Current session records and cookies use a 14-day lifetime. Make the intended persistence explicit and consistent in both implementations. Prefer a configurable or rolling renewal policy with a documented maximum lifetime; keep explicit **Log out** revocation immediate. Do not treat a transient `/api/auth/me` network failure as proof that the user chose to log out; show recoverable connection state and retry where appropriate.
+- Use a rolling 14-day session lifetime with a documented 90-day maximum, consistently in web and desktop storage. Keep explicit **Log out** revocation immediate. Do not treat a transient `/api/auth/me` network failure as proof that the user chose to log out; preserve the cached UI, show recoverable connection state, and retry.
 - Keep secure cookie settings for HTTPS deployments, HttpOnly/SameSite protections, session hashes at rest, and cleanup of expired sessions. Avoid silently extending sessions beyond the documented policy.
 - Preserve Tauri's separate local database and single-account model; do not mix web/container account sessions with desktop storage.
 

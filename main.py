@@ -4,6 +4,7 @@ import base64
 import re
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import sqlite3
@@ -35,6 +36,7 @@ OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
 DATABASE_PATH = BASE_DIR / ".tmp" / "markdown.db"
 SESSION_COOKIE = "mdtodocx_session"
 SESSION_TTL = 60 * 60 * 24 * 14
+SESSION_MAX_TTL = 60 * 60 * 24 * 90
 COOKIE_SECURE = os.getenv("MDTODOCX_COOKIE_SECURE", "0") == "1"
 REFERENCE_FOLDER.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="Markdown to DOCX", version="1.0.9")
@@ -77,6 +79,23 @@ class ExportRequest(BaseModel):
 class NoteRequest(BaseModel):
     title: str = Field(default="Untitled note", max_length=120)
     markdown: str = Field(default="", max_length=2_000_000)
+
+
+class FolderRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    parent_id: int | None = None
+
+
+class StarRequest(BaseModel):
+    starred: bool
+
+
+class FolderAssignment(BaseModel):
+    folder_id: int | None = None
+
+
+class SettingsRequest(BaseModel):
+    settings: dict
 
 
 class LoginCredentials(BaseModel):
@@ -146,6 +165,31 @@ def init_db() -> None:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(notes)")}
         if "user_id" not in columns:
             connection.execute("ALTER TABLE notes ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+        if "starred" not in columns:
+            connection.execute("ALTER TABLE notes ADD COLUMN starred INTEGER NOT NULL DEFAULT 0")
+        if "folder_id" not in columns:
+            connection.execute("ALTER TABLE notes ADD COLUMN folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL")
+        if "last_opened_at" not in columns:
+            connection.execute("ALTER TABLE notes ADD COLUMN last_opened_at TEXT")
+        connection.execute("""CREATE TABLE IF NOT EXISTS folders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            parent_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_notes_user_folder ON notes(user_id, folder_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_folders_user_parent ON folders(user_id, parent_id)")
+        connection.execute("""CREATE TABLE IF NOT EXISTS user_preferences (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            settings_json TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        session_columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
+        if "absolute_expires_at" not in session_columns:
+            connection.execute("ALTER TABLE sessions ADD COLUMN absolute_expires_at INTEGER")
+            connection.execute("UPDATE sessions SET absolute_expires_at = created_at + ? WHERE absolute_expires_at IS NULL", (SESSION_MAX_TTL,))
         user_columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
         if "email" not in user_columns:
             connection.execute("ALTER TABLE users ADD COLUMN email TEXT COLLATE NOCASE")
@@ -186,20 +230,25 @@ def _create_session(response: Response, user_id: int) -> None:
     session_id = secrets.token_urlsafe(32)
     now = int(time.time())
     with get_db() as connection:
-        connection.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", (_session_hash(session_id), user_id, now, now + SESSION_TTL))
+        connection.execute("INSERT INTO sessions (id_hash, user_id, created_at, expires_at, absolute_expires_at) VALUES (?, ?, ?, ?, ?)", (_session_hash(session_id), user_id, now, now + SESSION_TTL, now + SESSION_MAX_TTL))
     response.set_cookie(SESSION_COOKIE, session_id, max_age=SESSION_TTL, httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/")
 
 
-def current_user(session_cookie: str | None = Cookie(default=None, alias=SESSION_COOKIE)):
+def current_user(response: Response, session_cookie: str | None = Cookie(default=None, alias=SESSION_COOKIE)):
     if not session_cookie:
         raise HTTPException(status_code=401, detail="Please log in")
     with get_db() as connection:
+        now = int(time.time())
         row = connection.execute("""
-            SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
-            WHERE s.id_hash = ? AND s.expires_at > ?
-        """, (_session_hash(session_cookie), int(time.time()))).fetchone()
+            SELECT u.*, s.absolute_expires_at FROM sessions s JOIN users u ON u.id = s.user_id
+            WHERE s.id_hash = ? AND s.expires_at > ? AND s.absolute_expires_at > ?
+        """, (_session_hash(session_cookie), now, now)).fetchone()
     if not row or row["is_blocked"]:
         raise HTTPException(status_code=401, detail="Session is invalid or the account is blocked")
+    expires_at = min(now + SESSION_TTL, row["absolute_expires_at"])
+    with get_db() as connection:
+        connection.execute("UPDATE sessions SET expires_at = ? WHERE id_hash = ?", (expires_at, _session_hash(session_cookie)))
+    response.set_cookie(SESSION_COOKIE, session_cookie, max_age=max(0, expires_at - now), httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/")
     return row
 
 
@@ -320,6 +369,48 @@ def available_reference_styles() -> list[str]:
     if not ids and REFERENCE_DOC.exists():
         ids = ["Default"]
     return ids
+
+
+DEFAULT_USER_SETTINGS = {
+    "quick_reference_styles": ["Default", "Quad", "round"],
+    "equation_studio_enabled": True,
+    "line_numbers_enabled": False,
+    "new_note_base": "Notes",
+    "new_note_numbering": True,
+    "new_note_joiner": "-",
+    "autosave_enabled": False,
+    "autosave_interval_seconds": 10,
+    "layout_mode": "auto",
+}
+
+
+def normalize_user_settings(value: dict) -> dict:
+    settings = {**DEFAULT_USER_SETTINGS, **value}
+    installed = available_reference_styles()
+    requested_styles = settings.get("quick_reference_styles")
+    if not isinstance(requested_styles, list):
+        requested_styles = DEFAULT_USER_SETTINGS["quick_reference_styles"]
+    settings["quick_reference_styles"] = list(dict.fromkeys(
+        style for style in requested_styles if isinstance(style, str) and style in installed
+    ))[:6]
+    if not settings["quick_reference_styles"]:
+        settings["quick_reference_styles"] = [style for style in ("Default", "Quad", "round") if style in installed][:6]
+    for key in ("equation_studio_enabled", "line_numbers_enabled", "new_note_numbering", "autosave_enabled"):
+        if not isinstance(settings.get(key), bool):
+            settings[key] = DEFAULT_USER_SETTINGS[key]
+    base = settings.get("new_note_base")
+    clean_base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", base).strip()[:60] if isinstance(base, str) else ""
+    settings["new_note_base"] = clean_base or "Notes"
+    joiner = settings.get("new_note_joiner")
+    settings["new_note_joiner"] = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", joiner)[:4] if isinstance(joiner, str) else "-"
+    try:
+        interval = int(settings.get("autosave_interval_seconds", 10))
+    except (TypeError, ValueError):
+        interval = 10
+    settings["autosave_interval_seconds"] = max(5, min(interval, 3600))
+    if settings.get("layout_mode") not in ("auto", "one", "two"):
+        settings["layout_mode"] = "auto"
+    return settings
 
 
 def resolve_reference_doc(style: str) -> Path | None:
@@ -792,11 +883,140 @@ def delete_note(note_id: int, user=Depends(current_user)):
     return {"status": "deleted"}
 
 
+def _owned_folder(connection, folder_id: int, user_id: int):
+    row = connection.execute("SELECT * FROM folders WHERE id = ? AND user_id = ?", (folder_id, user_id)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    return row
+
+
+def _validate_folder_parent(connection, parent_id: int | None, user_id: int, folder_id: int | None = None):
+    if parent_id is None:
+        return
+    _owned_folder(connection, parent_id, user_id)
+    if folder_id is not None:
+        descendants = connection.execute("""WITH RECURSIVE tree(id) AS (
+            SELECT id FROM folders WHERE id = ? AND user_id = ?
+            UNION ALL SELECT f.id FROM folders f JOIN tree t ON f.parent_id = t.id WHERE f.user_id = ?
+        ) SELECT id FROM tree""", (folder_id, user_id, user_id)).fetchall()
+        if parent_id == folder_id or parent_id in {row[0] for row in descendants}:
+            raise HTTPException(status_code=400, detail="A folder cannot be moved inside itself")
+
+
+@app.get("/api/folders")
+def list_folders(user=Depends(current_user)):
+    with get_db() as connection:
+        return [dict(row) for row in connection.execute(
+            "SELECT * FROM folders WHERE user_id = ? ORDER BY name COLLATE NOCASE, id", (user["id"],)
+        ).fetchall()]
+
+
+@app.post("/api/folders")
+def create_folder(payload: FolderRequest, user=Depends(current_user)):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Folder name is required")
+    with get_db() as connection:
+        _validate_folder_parent(connection, payload.parent_id, user["id"])
+        if connection.execute("SELECT 1 FROM folders WHERE user_id = ? AND parent_id IS ? AND name = ? COLLATE NOCASE", (user["id"], payload.parent_id, name)).fetchone():
+            raise HTTPException(status_code=409, detail="A folder with that name already exists here")
+        cursor = connection.execute("INSERT INTO folders (user_id, name, parent_id) VALUES (?, ?, ?)", (user["id"], name, payload.parent_id))
+        return dict(connection.execute("SELECT * FROM folders WHERE id = ?", (cursor.lastrowid,)).fetchone())
+
+
+@app.put("/api/folders/{folder_id}")
+def update_folder(folder_id: int, payload: FolderRequest, user=Depends(current_user)):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Folder name is required")
+    with get_db() as connection:
+        _owned_folder(connection, folder_id, user["id"])
+        _validate_folder_parent(connection, payload.parent_id, user["id"], folder_id)
+        if connection.execute("SELECT 1 FROM folders WHERE user_id = ? AND id <> ? AND parent_id IS ? AND name = ? COLLATE NOCASE", (user["id"], folder_id, payload.parent_id, name)).fetchone():
+            raise HTTPException(status_code=409, detail="A folder with that name already exists here")
+        connection.execute("UPDATE folders SET name = ?, parent_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (name, payload.parent_id, folder_id))
+        return dict(connection.execute("SELECT * FROM folders WHERE id = ?", (folder_id,)).fetchone())
+
+
+@app.delete("/api/folders/{folder_id}")
+def delete_folder(folder_id: int, user=Depends(current_user)):
+    with get_db() as connection:
+        _owned_folder(connection, folder_id, user["id"])
+        connection.execute("""WITH RECURSIVE folder_tree(id) AS (
+            SELECT id FROM folders WHERE id = ? AND user_id = ?
+            UNION ALL
+            SELECT child.id FROM folders child JOIN folder_tree parent ON child.parent_id = parent.id
+            WHERE child.user_id = ?
+        ) DELETE FROM notes WHERE user_id = ? AND folder_id IN (SELECT id FROM folder_tree)""",
+            (folder_id, user["id"], user["id"], user["id"]))
+        connection.execute("""WITH RECURSIVE folder_tree(id) AS (
+            SELECT id FROM folders WHERE id = ? AND user_id = ?
+            UNION ALL
+            SELECT child.id FROM folders child JOIN folder_tree parent ON child.parent_id = parent.id
+            WHERE child.user_id = ?
+        ) DELETE FROM folders WHERE user_id = ? AND id IN (SELECT id FROM folder_tree)""",
+            (folder_id, user["id"], user["id"], user["id"]))
+    return {"status": "deleted"}
+
+
+@app.patch("/api/notes/{note_id}/star")
+def set_note_star(note_id: int, payload: StarRequest, user=Depends(current_user)):
+    with get_db() as connection:
+        result = connection.execute("UPDATE notes SET starred = ? WHERE id = ? AND user_id = ?", (int(payload.starred), note_id, user["id"]))
+        if not result.rowcount:
+            raise HTTPException(status_code=404, detail="Note not found")
+        return dict(connection.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone())
+
+
+@app.patch("/api/notes/{note_id}/folder")
+def set_note_folder(note_id: int, payload: FolderAssignment, user=Depends(current_user)):
+    with get_db() as connection:
+        if payload.folder_id is not None:
+            _owned_folder(connection, payload.folder_id, user["id"])
+        result = connection.execute("UPDATE notes SET folder_id = ? WHERE id = ? AND user_id = ?", (payload.folder_id, note_id, user["id"]))
+        if not result.rowcount:
+            raise HTTPException(status_code=404, detail="Note not found")
+        return dict(connection.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone())
+
+
+@app.post("/api/notes/{note_id}/open")
+def mark_note_open(note_id: int, user=Depends(current_user)):
+    with get_db() as connection:
+        result = connection.execute("UPDATE notes SET last_opened_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?", (note_id, user["id"]))
+        if not result.rowcount:
+            raise HTTPException(status_code=404, detail="Note not found")
+    return {"status": "opened"}
+
+
 @app.get("/api/reference-styles")
 def list_reference_styles(_user=Depends(current_user)):
     """Available reference templates (docx file names in the references folder)."""
     style_ids = available_reference_styles()
     return {"styles": [{"id": style_id, "name": style_id} for style_id in style_ids]}
+
+
+@app.get("/api/settings")
+def get_user_settings(user=Depends(current_user)):
+    with get_db() as connection:
+        row = connection.execute("SELECT settings_json FROM user_preferences WHERE user_id = ?", (user["id"],)).fetchone()
+    try:
+        stored = json.loads(row["settings_json"]) if row else {}
+    except (TypeError, json.JSONDecodeError):
+        stored = {}
+    if not isinstance(stored, dict):
+        stored = {}
+    return {"settings": normalize_user_settings(stored)}
+
+
+@app.put("/api/settings")
+def update_user_settings(payload: SettingsRequest, user=Depends(current_user)):
+    settings = normalize_user_settings(payload.settings)
+    with get_db() as connection:
+        connection.execute("""INSERT INTO user_preferences (user_id, settings_json, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id) DO UPDATE SET settings_json = excluded.settings_json, updated_at = CURRENT_TIMESTAMP""",
+            (user["id"], json.dumps(settings, separators=(",", ":"))))
+    return {"settings": settings}
 
 
 @app.post("/api/export")
