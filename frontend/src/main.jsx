@@ -9,6 +9,7 @@ import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import { fromMarkdown } from 'mdast-util-from-markdown'
 import { invoke, isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { save } from '@tauri-apps/plugin-dialog'
 import './styles.css'
 import { dslToLatex, SHORTCUTS, toMarkdownMath } from './eqShortcuts.js'
@@ -57,8 +58,167 @@ function renderMath(source) {
   return { source: sourceWithCodeRestored, mathBlocks }
 }
 
+function latexCodeRanges(source) {
+  const ranges = []
+  const visit = (node) => {
+    if ((node.type === 'code' || node.type === 'inlineCode') && node.position) {
+      ranges.push([node.position.start.offset, node.position.end.offset])
+    }
+    for (const child of node.children ?? []) visit(child)
+  }
+  visit(fromMarkdown(source))
+  return ranges
+}
+
+function normalizeLatexEscapes(value, sourceOffset, codeRanges) {
+  let output = ''
+  let codeIndex = codeRanges.findIndex(([, end]) => end > sourceOffset)
+  if (codeIndex < 0) codeIndex = codeRanges.length
+  for (let index = 0; index < value.length;) {
+    const absoluteIndex = sourceOffset + index
+    while (codeIndex < codeRanges.length && codeRanges[codeIndex][1] <= absoluteIndex) codeIndex++
+    const codeRange = codeRanges[codeIndex]
+    if (codeRange && absoluteIndex >= codeRange[0] && absoluteIndex < codeRange[1]) {
+      const copyUntil = Math.min(value.length, codeRange[1] - sourceOffset)
+      output += value.slice(index, copyUntil)
+      index = copyUntil
+      continue
+    }
+    if (value[index] !== '\\') {
+      output += value[index++]
+      continue
+    }
+    let end = index
+    while (value[end] === '\\') end++
+    const count = end - index
+    const next = value[end]
+    // Markdown escapes `_` and `*` by prefixing them with a backslash. Inside a
+    // math span the character is literal LaTeX, so drop the escape -- including
+    // when it sits in the middle of a token such as `x^\*` or `x\_i` rather
+    // than standing alone as a word. Doubled-or-longer runs keep one slash.
+    if (count === 1 && (next === '_' || next === '*')) {
+      index = end
+    } else if (count >= 2 && (next === '_' || next === '*')) {
+      output += `\\${next}`
+      index = end + 1
+    } else if (count === 2 && next === '|') {
+      // One level of escaping before a pipe should leave LaTeX's norm delimiter.
+      output += '\\|'
+      index = end + 1
+    } else if (count === 3 || count === 4) {
+      output += '\\\\'
+      index = end
+    } else if (count >= 5) {
+      output += '\\\\\\\\'
+      index = end
+    } else {
+      output += '\\'.repeat(count)
+      index = end
+    }
+  }
+  return output
+}
+
+function skipDollarMath(source, start) {
+  const width = source.startsWith('$$', start) ? 2 : 1
+  const limit = width === 1 ? source.indexOf('\n', start + 1) : source.length
+  const endLimit = limit === -1 ? source.length : limit
+  for (let index = start + width; index < endLimit;) {
+    if (source[index] === '\\') { index += Math.min(2, endLimit - index); continue }
+    if (source[index] === '$' && (width === 1 || source[index + 1] === '$')) return index + width
+    index++
+  }
+  return start + 1
+}
+
+function cleanupLatexBlocks(source) {
+  const codeRanges = latexCodeRanges(source)
+  let codeIndex = 0
+  let cursor = 0
+  let output = ''
+  let changed = false
+  while (cursor < source.length) {
+    while (codeIndex < codeRanges.length && codeRanges[codeIndex][1] <= cursor) codeIndex++
+    const codeRange = codeRanges[codeIndex]
+    if (codeRange && cursor >= codeRange[0] && cursor < codeRange[1]) {
+      output += source.slice(cursor, codeRange[1])
+      cursor = codeRange[1]
+      continue
+    }
+    if (source[cursor] === '$') {
+      const next = skipDollarMath(source, cursor)
+      output += source.slice(cursor, next)
+      cursor = next
+      continue
+    }
+
+    if (source[cursor] !== '\\') {
+      output += source[cursor++]
+      continue
+    }
+    let openerEnd = cursor
+    while (source[openerEnd] === '\\') openerEnd++
+    const slashCount = openerEnd - cursor
+    const openChar = source[openerEnd]
+    if ((slashCount !== 1 && slashCount !== 2) || !['[', '('].includes(openChar)) {
+      output += source.slice(cursor, openerEnd)
+      cursor = openerEnd
+      continue
+    }
+
+    const closeChar = openChar === '[' ? ']' : ')'
+    let scan = openerEnd + 1
+    let closeStart = -1
+    let closeSlashCount = 0
+    while (scan < source.length) {
+      while (codeIndex < codeRanges.length && codeRanges[codeIndex][1] <= scan) codeIndex++
+      const innerCodeRange = codeRanges[codeIndex]
+      if (innerCodeRange && scan >= innerCodeRange[0] && scan < innerCodeRange[1]) {
+        scan = innerCodeRange[1]
+        continue
+      }
+      if (source[scan] === '$') { scan = skipDollarMath(source, scan); continue }
+      if (source[scan] === '\\') {
+        let runEnd = scan
+        while (source[runEnd] === '\\') runEnd++
+        if ((runEnd - scan === 1 || runEnd - scan === 2) && source[runEnd] === closeChar) {
+          closeStart = scan
+          closeSlashCount = runEnd - scan
+          break
+        }
+        scan = runEnd
+        continue
+      }
+      scan++
+    }
+    if (closeStart === -1) {
+      output += source.slice(cursor, openerEnd)
+      cursor = openerEnd
+      continue
+    }
+
+    const rawContent = source.slice(openerEnd + 1, closeStart)
+    const normalizedContent = normalizeLatexEscapes(rawContent, openerEnd + 1, codeRanges)
+    output += `\\${openChar}${normalizedContent}\\${closeChar}`
+    changed ||= slashCount === 2 || normalizedContent !== rawContent
+    cursor = closeStart + closeSlashCount + 1
+  }
+  return { value: changed ? output : source, changed }
+}
+
 function escapeHtml(value) { 
   return value.replace(/[&<>'"]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[character]) 
+}
+
+function findLiteralRanges(source, query, matchCase, wholeWord) {
+  if (!query) return []
+  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = wholeWord ? `(?<![\\p{L}\\p{N}_])(?:${escaped})(?![\\p{L}\\p{N}_])` : escaped
+  const matches = []
+  for (const match of source.matchAll(new RegExp(pattern, matchCase ? 'gu' : 'giu'))) {
+    matches.push([match.index, match.index + match[0].length])
+  }
+  return matches
 }
 
 // CommonMark renders any line indented 4+ spaces as an indented code block,
@@ -248,16 +408,18 @@ function markdownClassMap(source) {
   return classes
 }
 
-function renderBackdropHtml(source) {
+function renderBackdropHtml(source, findRange) {
   const classes = markdownClassMap(source)
   let html = ''
   let i = 0
   while (i < source.length) {
     const key = classes[i] ? [...classes[i]].sort().join(' ') : null
+    const isFindMatch = Boolean(findRange && i >= findRange[0] && i < findRange[1])
     let j = i + 1
-    while (j < source.length && (classes[j] ? [...classes[j]].sort().join(' ') : null) === key) j++
+    while (j < source.length && (classes[j] ? [...classes[j]].sort().join(' ') : null) === key && Boolean(findRange && j >= findRange[0] && j < findRange[1]) === isFindMatch) j++
     const chunk = escapeHtml(source.slice(i, j))
-    html += key ? `<span class="${key}">${chunk}</span>` : chunk
+    const spanClasses = [key, isFindMatch ? 'find-active' : null].filter(Boolean).join(' ')
+    html += spanClasses ? `<span class="${spanClasses}">${chunk}</span>` : chunk
     i = j
   }
   return html
@@ -266,18 +428,31 @@ function renderBackdropHtml(source) {
 /**
  * VS Code-style syntax-highlighted Markdown Editor
  */
-function MarkdownCodeEditor({ value, onChange, onScrollSync, editorRef }) {
+function MarkdownCodeEditor({ value, onChange, onScrollSync, editorRef, findRange }) {
   const backdropRef = useRef(null)
 
   // Highlight markdown syntax via the CommonMark AST (exact-offset overlay)
   const highlightedCode = useMemo(() => {
     try {
       const raw = value || ''
-      return renderBackdropHtml(raw) + (raw.endsWith('\n') ? ' ' : '')
+      return renderBackdropHtml(raw, findRange) + (raw.endsWith('\n') ? ' ' : '')
     } catch {
       return escapeHtml(value || '')
     }
-  }, [value])
+  }, [value, findRange?.[0], findRange?.[1]])
+
+  useEffect(() => {
+    if (!findRange || !backdropRef.current) return
+    const match = backdropRef.current.querySelector('.find-active')
+    if (!match) return
+    match.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    const textarea = editorRef.current
+    if (textarea) {
+      textarea.scrollTop = backdropRef.current.scrollTop
+      textarea.scrollLeft = backdropRef.current.scrollLeft
+      textarea.dispatchEvent(new Event('scroll'))
+    }
+  }, [value, findRange?.[0], findRange?.[1], onScrollSync])
 
   const handleScroll = (e) => {
     if (backdropRef.current) {
@@ -530,16 +705,28 @@ function AdminPanel({ onClose }) {
 }
 
 function App() {
+  const draftRef = useRef(readDraft())
+  const initialDraft = draftRef.current
   const [user, setUser] = useState(null)
   const [authChecked, setAuthChecked] = useState(false)
-  const [markdown, setMarkdown] = useState(() => readDraft()?.markdown ?? starter)
-  const [filename, setFilename] = useState(() => readDraft()?.filename ?? 'my-document')
-  const [noteId, setNoteId] = useState(() => readDraft()?.noteId ?? null)
+  const [markdown, setMarkdown] = useState(() => initialDraft?.markdown ?? starter)
+  const [filename, setFilename] = useState(() => initialDraft?.filename ?? 'my-document')
+  const [noteId, setNoteId] = useState(() => initialDraft?.noteId ?? null)
   const [notes, setNotes] = useState([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
-  const [saved, setSaved] = useState(() => readDraft()?.saved ?? false)
+  const [saved, setSaved] = useState(() => initialDraft?.saved ?? false)
+  const [saveFeedback, setSaveFeedback] = useState(null)
+  const [exportFeedback, setExportFeedback] = useState(null)
+  const [findOpen, setFindOpen] = useState(false)
+  const [replaceOpen, setReplaceOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [replaceValue, setReplaceValue] = useState('')
+  const [replaceMessage, setReplaceMessage] = useState('')
+  const [matchCase, setMatchCase] = useState(false)
+  const [wholeWord, setWholeWord] = useState(false)
+  const [activeMatch, setActiveMatch] = useState(0)
+  const [confirmAction, setConfirmAction] = useState(null)
   const [maximized, setMaximized] = useState(false)
   const [liveScroll, setLiveScroll] = useState(true)
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('mdtodocx-theme') === 'dark')
@@ -549,11 +736,31 @@ function App() {
   const [eqOpen, setEqOpen] = useState(() => {
     try { return localStorage.getItem('mdtodocx-equation-studio-open') !== 'false' } catch { return true }
   })
-  const [reference, setReference] = useState(() => readDraft()?.reference ?? 'Default')
+  const [reference, setReference] = useState(() => initialDraft?.reference ?? 'Default')
   const [referenceStyles, setReferenceStyles] = useState([{ id: 'Default', name: 'Default' }])
   const editorRef = useRef(null)
+  const findInputRef = useRef(null)
   const previewRef = useRef(null)
   const tikzCacheRef = useRef(new Map())
+  const markdownRef = useRef(markdown)
+  const filenameRef = useRef(filename)
+  const noteIdRef = useRef(noteId)
+  const revisionRef = useRef(0)
+  const dirtyRef = useRef(Boolean(initialDraft?.dirty ?? (initialDraft && !initialDraft.saved && (initialDraft.markdown !== starter || initialDraft.filename !== 'my-document'))))
+  const documentKeyRef = useRef(0)
+  const savePromiseRef = useRef(null)
+  const queuedSaveRef = useRef(false)
+  const lastSaveFeedbackAtRef = useRef(0)
+  const exportInFlightRef = useRef(false)
+  const saveFeedbackTimerRef = useRef(null)
+  const exportFeedbackTimerRef = useRef(null)
+  const closeAllowedRef = useRef(false)
+  markdownRef.current = markdown
+  filenameRef.current = filename
+  noteIdRef.current = noteId
+  const findMatches = useMemo(() => {
+    return findLiteralRanges(markdown, findQuery, matchCase, wholeWord)
+  }, [markdown, findQuery, matchCase, wholeWord])
   const preview = useMemo(() => {
     try {
       // Process math while every diagram is still a fenced code block. Once a
@@ -583,7 +790,7 @@ function App() {
   useEffect(() => { fetch('/api/auth/me').then(response => response.ok ? response.json() : null).then(value => { setUser(value); setAuthChecked(true) }).catch(() => setAuthChecked(true)) }, [])
   useEffect(() => { if (user) { loadNotes(); loadStyles() } }, [user])
   useEffect(() => {
-    try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ markdown, filename, noteId, saved, reference })) } catch { /* local draft storage is optional */ }
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ markdown, filename, noteId, saved, reference, dirty: dirtyRef.current })) } catch { /* local draft storage is optional */ }
   }, [markdown, filename, noteId, saved, reference])
   useEffect(() => {
     document.documentElement.dataset.theme = darkMode ? 'dark' : 'light'
@@ -592,6 +799,40 @@ function App() {
   useEffect(() => {
     try { localStorage.setItem('mdtodocx-equation-studio-open', String(eqOpen)) } catch { /* preference storage is optional */ }
   }, [eqOpen])
+  useEffect(() => {
+    if (!findOpen) return
+    requestAnimationFrame(() => findInputRef.current?.focus())
+  }, [findOpen])
+  useEffect(() => {
+    if (!findOpen || !findMatches.length) return
+    const [start, end] = findMatches[Math.min(activeMatch, findMatches.length - 1)]
+    editorRef.current?.setSelectionRange(start, end)
+  }, [findOpen, findMatches, activeMatch])
+  useEffect(() => () => {
+    clearTimeout(saveFeedbackTimerRef.current)
+    clearTimeout(exportFeedbackTimerRef.current)
+  }, [])
+  useEffect(() => {
+    if (!authChecked) return
+    if (isTauri()) {
+      let unlisten
+      getCurrentWindow().onCloseRequested((event) => {
+        if (closeAllowedRef.current) return
+        if (dirtyRef.current) {
+          event.preventDefault()
+          setConfirmAction({ kind: 'close' })
+        }
+      }).then((removeListener) => { unlisten = removeListener }).catch(() => {})
+      return () => unlisten?.()
+    }
+    const warnBeforeClose = (event) => {
+      if (!dirtyRef.current) return
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', warnBeforeClose)
+    return () => window.removeEventListener('beforeunload', warnBeforeClose)
+  }, [authChecked])
   useEffect(() => {
     mermaid.initialize({ startOnLoad: false, theme: 'neutral', securityLevel: 'strict' })
     mermaid.run({ nodes: previewRef.current?.querySelectorAll('.mermaid') || [] }).catch(() => setError('One of the Mermaid diagrams could not be rendered.'))
@@ -663,24 +904,191 @@ function App() {
   }, [markdown])
   useEffect(() => {
     const onKeyDown = (event) => {
-      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); exportDoc() }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); saveNote() }
-      if (event.key === 'Escape') setMaximized(false)
+      if (!user) return
+      const command = event.metaKey || event.ctrlKey
+      const key = event.key.toLowerCase()
+      const target = event.target
+      const editorFocused = target === editorRef.current
+      if (command && key === 's') { event.preventDefault(); saveNote(); return }
+      if (command && key === 'n') { event.preventDefault(); requestDocumentChange(newDocument); return }
+      if (command && key === 'e') { event.preventDefault(); exportDoc(); return }
+      if (command && key === 'f') { event.preventDefault(); openFind(false); return }
+      if (command && key === 'h') { event.preventDefault(); openFind(true); return }
+      if (command && key === 'enter') { event.preventDefault(); exportDoc(); return }
+      if (command && key === 'b' && editorFocused) { event.preventDefault(); wrapSelection('**', '**'); return }
+      if (command && key === 'i' && editorFocused) { event.preventDefault(); wrapSelection('*', '*'); return }
+      if (command && key === '/' && editorFocused) { event.preventDefault(); runLatexCleanup(); return }
+      if (event.key === 'Escape') {
+        if (confirmAction) setConfirmAction(null)
+        else if (findOpen) { setFindOpen(false); setReplaceOpen(false) }
+        else setMaximized(false)
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [markdown, filename, noteId])
+  }, [markdown, filename, noteId, findOpen, confirmAction, user])
+
+  function setSaveStatus(status, message = '') {
+    clearTimeout(saveFeedbackTimerRef.current)
+    setSaveFeedback({ status, message })
+  }
+  function finishSaveStatus(status, message = '', delay = 1000) {
+    clearTimeout(saveFeedbackTimerRef.current)
+    setSaveFeedback({ status, message })
+    saveFeedbackTimerRef.current = setTimeout(() => setSaveFeedback(null), delay)
+  }
+  function finishExportStatus(status, message = '', delay = 1400) {
+    clearTimeout(exportFeedbackTimerRef.current)
+    setExportFeedback({ status, message })
+    exportFeedbackTimerRef.current = setTimeout(() => setExportFeedback(null), delay)
+  }
+
+  function updateMarkdown(next) {
+    markdownRef.current = next
+    revisionRef.current++
+    dirtyRef.current = true
+    if (savePromiseRef.current) queuedSaveRef.current = true
+    setMarkdown(next)
+    setSaved(false)
+  }
+  function updateFilename(next) {
+    filenameRef.current = next
+    revisionRef.current++
+    dirtyRef.current = true
+    if (savePromiseRef.current) queuedSaveRef.current = true
+    setFilename(next)
+    setSaved(false)
+  }
+  function resetDocumentState(nextMarkdown, nextFilename, nextNoteId, isSaved) {
+    documentKeyRef.current++
+    revisionRef.current = 0
+    dirtyRef.current = !isSaved && Boolean(nextMarkdown)
+    markdownRef.current = nextMarkdown
+    filenameRef.current = nextFilename
+    noteIdRef.current = nextNoteId
+    setMarkdown(nextMarkdown)
+    setFilename(nextFilename)
+    setNoteId(nextNoteId)
+    setSaved(isSaved)
+  }
+  function requestDocumentChange(action) {
+    if (dirtyRef.current) setConfirmAction({ kind: 'navigate', action })
+    else action()
+  }
+  function openFind(withReplace) {
+    setFindOpen(true)
+    setReplaceOpen(withReplace)
+    requestAnimationFrame(() => findInputRef.current?.focus())
+  }
+  async function confirmSaveAndContinue() {
+    const action = confirmAction
+    if (!action) return
+    if (action.kind === 'close' && !dirtyRef.current) {
+      setConfirmAction(null)
+      closeAllowedRef.current = true
+      await getCurrentWindow().close()
+      return
+    }
+    const didSave = await saveNote()
+    if (!didSave) return
+    setConfirmAction(null)
+    if (action.kind === 'navigate') action.action()
+    if (action.kind === 'close') {
+      closeAllowedRef.current = true
+      await getCurrentWindow().close()
+    }
+  }
+  async function confirmDiscardAndContinue() {
+    const action = confirmAction
+    if (!action) return
+    setConfirmAction(null)
+    if (action.kind === 'navigate') action.action()
+    if (action.kind === 'close') {
+      closeAllowedRef.current = true
+      await getCurrentWindow().close()
+    }
+  }
 
   function insertEq(block) {
     const ta = editorRef.current
-    const start = ta ? ta.selectionStart : markdown.length
-    const end = ta ? ta.selectionEnd : markdown.length
-    const before = markdown.slice(0, start)
-    const after = markdown.slice(end)
+    const source = markdownRef.current
+    const start = ta ? ta.selectionStart : source.length
+    const end = ta ? ta.selectionEnd : source.length
+    const before = source.slice(0, start)
+    const after = source.slice(end)
     const needsNl = before && !before.endsWith('\n') ? '\n' : ''
     const next = `${before}${needsNl}${block}\n${after}`
-    setMarkdown(next); setSaved(false)
+    updateMarkdown(next)
     setTimeout(() => { if (ta) { const p = (before + needsNl + block + '\n').length; ta.focus(); ta.setSelectionRange(p, p) } }, 0)
+  }
+  function wrapSelection(beforeMarker, afterMarker) {
+    const ta = editorRef.current
+    if (!ta) return
+    const source = markdownRef.current
+    const start = ta.selectionStart
+    const end = ta.selectionEnd
+    const selected = source.slice(start, end)
+    const replacement = `${beforeMarker}${selected}${afterMarker}`
+    const next = `${source.slice(0, start)}${replacement}${source.slice(end)}`
+    updateMarkdown(next)
+    requestAnimationFrame(() => {
+      ta.focus()
+      if (selected) ta.setSelectionRange(start + beforeMarker.length, start + beforeMarker.length + selected.length)
+      else {
+        const caret = start + beforeMarker.length
+        ta.setSelectionRange(caret, caret)
+      }
+    })
+  }
+  function runLatexCleanup() {
+    const result = cleanupLatexBlocks(markdownRef.current)
+    if (result.changed) {
+      const ta = editorRef.current
+      const start = ta?.selectionStart ?? 0
+      const end = ta?.selectionEnd ?? start
+      updateMarkdown(result.value)
+      requestAnimationFrame(() => {
+        if (!ta) return
+        ta.focus()
+        ta.setSelectionRange(Math.min(start, result.value.length), Math.min(end, result.value.length))
+      })
+    }
+  }
+  function selectFindMatch(index) {
+    if (!findMatches.length) return
+    const normalized = (index + findMatches.length) % findMatches.length
+    setActiveMatch(normalized)
+    requestAnimationFrame(() => {
+      const ta = editorRef.current
+      if (!ta) return
+      ta.focus()
+      ta.setSelectionRange(...findMatches[normalized])
+    })
+  }
+  function replaceCurrentMatch() {
+    if (!findMatches.length) return
+    const [start, end] = findMatches[activeMatch] ?? findMatches[0]
+    const next = `${markdownRef.current.slice(0, start)}${replaceValue}${markdownRef.current.slice(end)}`
+    updateMarkdown(next)
+    setReplaceMessage('Replaced 1 match')
+    setActiveMatch(Math.min(activeMatch, Math.max(findMatches.length - 2, 0)))
+    requestAnimationFrame(() => findInputRef.current?.focus())
+  }
+  function replaceAllMatches() {
+    if (!findQuery || !findMatches.length) return
+    const source = markdownRef.current
+    const replacedCount = findMatches.length
+    let output = ''
+    let cursor = 0
+    for (const [start, end] of findMatches) {
+      output += source.slice(cursor, start) + replaceValue
+      cursor = end
+    }
+    output += source.slice(cursor)
+    updateMarkdown(output)
+    setReplaceMessage(`Replaced ${replacedCount} ${replacedCount === 1 ? 'match' : 'matches'}`)
+    setActiveMatch(0)
+    requestAnimationFrame(() => findInputRef.current?.focus())
   }
   async function loadNotes() {
     try { const response = await fetch('/api/notes'); if (response.ok) setNotes(await response.json()) } catch { /* offline UI still works */ }
@@ -696,46 +1104,119 @@ function App() {
       }
     } catch { /* offline UI still works */ }
   }
-  function newDocument() { setMarkdown(''); setFilename('untitled'); setNoteId(null); setSaved(false); setError('') }
-  function openDocument(item) { setMarkdown(item.markdown); setFilename(item.title.replace(/\.md$/i, '')); setNoteId(item.note_id || item.id); setSaved(true); setError('') }
+  function newDocument() { resetDocumentState('', 'untitled', null, false); dirtyRef.current = false; setError('') }
+  function openDocument(item) { resetDocumentState(item.markdown, item.title.replace(/\.md$/i, ''), item.note_id || item.id, true); setError('') }
   async function saveNote() {
-    setBusy(true); setError('')
-    try {
-      const response = await fetch(noteId ? `/api/notes/${noteId}` : '/api/notes', { method: noteId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: filename || 'Untitled note', markdown }) })
-      if (!response.ok) throw new Error('Could not save note')
-      const note = await response.json(); setNoteId(note.id); setSaved(true); await loadNotes()
-    } catch (e) { setError(e.message) } finally { setBusy(false) }
+    if (savePromiseRef.current) {
+      queuedSaveRef.current = true
+      return savePromiseRef.current
+    }
+    if (!dirtyRef.current && noteIdRef.current) {
+      const now = Date.now()
+      if (now - lastSaveFeedbackAtRef.current >= 1000) {
+        lastSaveFeedbackAtRef.current = now
+        finishSaveStatus('saved', 'Already saved', 1000)
+      }
+      return true
+    }
+    setError('')
+    setSaveStatus('saving', 'Saving…')
+    const saveRun = (async () => {
+      let success = true
+      let rounds = 0
+      let lastDocumentKey = documentKeyRef.current
+      try {
+        do {
+          queuedSaveRef.current = false
+          const snapshot = {
+            markdown: markdownRef.current,
+            filename: filenameRef.current,
+            noteId: noteIdRef.current,
+            revision: revisionRef.current,
+            documentKey: documentKeyRef.current,
+          }
+          lastDocumentKey = snapshot.documentKey
+          const response = await fetch(snapshot.noteId ? `/api/notes/${snapshot.noteId}` : '/api/notes', {
+            method: snapshot.noteId ? 'PUT' : 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: snapshot.filename || 'Untitled note', markdown: snapshot.markdown }),
+          })
+          const note = await response.json().catch(() => null)
+          if (!response.ok) throw new Error(note?.detail || 'Could not save note')
+          if (documentKeyRef.current === snapshot.documentKey) {
+            noteIdRef.current = note.id
+            setNoteId(note.id)
+            const unchanged = revisionRef.current === snapshot.revision
+            dirtyRef.current = !unchanged
+            setSaved(unchanged)
+            queuedSaveRef.current = !unchanged
+          }
+          await loadNotes()
+          rounds++
+        } while (queuedSaveRef.current && rounds < 20 && documentKeyRef.current === lastDocumentKey)
+        if (documentKeyRef.current === lastDocumentKey && dirtyRef.current) {
+          success = false
+          finishSaveStatus('error', 'Some changes are still unsaved. Save again.', 2600)
+        }
+      } catch (saveError) {
+        success = false
+        queuedSaveRef.current = false
+        finishSaveStatus('error', saveError.message || 'Could not save note', 2600)
+      } finally {
+        savePromiseRef.current = null
+        if (success && documentKeyRef.current === lastDocumentKey) {
+          lastSaveFeedbackAtRef.current = Date.now()
+          finishSaveStatus('saved', 'Saved', 1000)
+        }
+      }
+      return success
+    })()
+    savePromiseRef.current = saveRun
+    return saveRun
   }
   async function deleteNote(event, id) {
     event.stopPropagation()
-    if (!window.confirm('Delete this note?')) return
-    setBusy(true); setError('')
-    try {
-      const response = await fetch(`/api/notes/${id}`, { method: 'DELETE' })
-      if (!response.ok) throw new Error('Could not delete note')
-      if (noteId === id) newDocument()
-      await loadNotes()
-    } catch (e) { setError(e.message) } finally { setBusy(false) }
+    const performDelete = async () => {
+      if (!window.confirm('Delete this note?')) return
+      setBusy(true); setError('')
+      try {
+        const response = await fetch(`/api/notes/${id}`, { method: 'DELETE' })
+        if (!response.ok) throw new Error('Could not delete note')
+        if (noteIdRef.current === id) newDocument()
+        await loadNotes()
+      } catch (e) { setError(e.message) } finally { setBusy(false) }
+    }
+    if (noteIdRef.current === id && dirtyRef.current) {
+      setConfirmAction({ kind: 'navigate', action: performDelete })
+      return
+    }
+    await performDelete()
   }
   async function exportDoc() {
-    setBusy(true); setError(''); setNotice('')
+    if (exportInFlightRef.current) return
+    exportInFlightRef.current = true
+    clearTimeout(exportFeedbackTimerRef.current)
+    setExportFeedback({ status: 'exporting', message: 'Preparing export…' })
+    setError('')
     try {
       const response = await fetch('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ markdown, filename: `${filename || 'document'}.md`, reference }) })
       if (!response.ok) { const body = await response.json(); throw new Error(body.detail || 'Export failed') }
       const blob = await response.blob()
       const suggestedName = `${filename || 'document'}.docx`
       if (isTauri()) {
+        setExportFeedback({ status: 'exporting', message: 'Choose where to save…' })
         const path = await save({
           defaultPath: suggestedName,
           filters: [{ name: 'Word document', extensions: ['docx'] }],
         })
         if (path) {
+          setExportFeedback({ status: 'exporting', message: 'Saving Word document…' })
           const result = await invoke('save_export_file', {
             path,
             contents: Array.from(new Uint8Array(await blob.arrayBuffer())),
           })
-          setNotice(`Saved ${result.bytesWritten.toLocaleString()} bytes to ${result.path}`)
-        }
+          finishExportStatus('ready', 'Document saved')
+        } else finishExportStatus('canceled', 'Export canceled')
       } else {
         const url = URL.createObjectURL(blob)
         const link = document.createElement('a')
@@ -743,9 +1224,14 @@ function App() {
         link.download = suggestedName
         link.click()
         setTimeout(() => URL.revokeObjectURL(url), 1000)
-        setNotice('The document download has started.')
+        finishExportStatus('ready', 'Download ready')
       }
-    } catch (e) { setError(e.message || String(e)) } finally { setBusy(false) }
+    } catch (e) {
+      const message = e.message || String(e)
+      finishExportStatus('error', message, 3000)
+    } finally {
+      exportInFlightRef.current = false
+    }
   }
   function syncScroll(event) {
     if (!liveScroll) return
@@ -758,14 +1244,29 @@ function App() {
   }
 
   if (!authChecked) return null
-  if (!user) return <AuthScreen onLogin={setUser} />
+  if (!user) return <>
+    <AuthScreen onLogin={setUser} />
+    {confirmAction?.kind === 'close' && <div className="modal-backdrop" role="presentation"><section className="unsaved-dialog" role="alertdialog" aria-modal="true" aria-labelledby="draft-close-title">
+      <p className="eyebrow">LOCAL DRAFT</p><h2 id="draft-close-title">Close MarkDoc?</h2><p>Your current draft is stored on this device, but it has not been saved to a note.</p>
+      <div className="unsaved-actions"><button className="secondary" onClick={() => setConfirmAction(null)}>Stay open</button><button className="export" onClick={confirmDiscardAndContinue}>Close app</button></div>
+    </section></div>}
+  </>
   async function signOut() { await fetch('/api/auth/logout', { method: 'POST' }); setUser(null); setNotes([]) }
+  const activity = exportFeedback?.status === 'exporting'
+    ? exportFeedback
+    : saveFeedback?.status === 'saving'
+      ? saveFeedback
+      : exportFeedback || saveFeedback
 
   return <main className={`shell ${maximized ? 'is-maximized' : ''}`}>
-    <header className="topbar"><Brand /><div className="top-actions"><span className="welcome">{user.email || user.username}</span>{user.is_admin && <button className="secondary" onClick={() => setAdminOpen(true)}>Admin</button>}<span className="status"><i /> {saved ? 'Saved to notes' : 'Unsaved changes'}</span><button className="secondary" onClick={() => setEqOpen(v => !v)} title="Equation helper">{eqOpen ? '∑ Hide eq' : '∑ Equations'}</button><button className="theme-toggle" onClick={() => setDarkMode(v => !v)} title="Toggle dark mode">{darkMode ? '☀ Light' : '☾ Dark'}</button><button className="secondary" onClick={signOut}>Log out</button><button className="secondary" onClick={saveNote} disabled={busy}>＋ Save note</button><button className="export" onClick={exportDoc} disabled={busy || !markdown.trim()}><span>↓</span>{busy ? 'Working…' : 'Export to Word'}</button></div></header>
-    <section className="intro"><div><p className="eyebrow">MARKDOWN DOCUMENT STUDIO</p><h1>From plain text<br /><em>to polished pages.</em></h1><p className="subtitle">A focused writing space for turning Markdown into beautiful, editable Word documents.</p></div><div className="doc-info"><label>DOCUMENT NAME<input value={filename} onChange={e => { setFilename(e.target.value); setSaved(false) }} /><small>.docx</small></label><div className="doc-row"><span className="doc-info-label">REFERENCE STYLE</span><span className="style-row">{referenceStyles.map(style => <button key={style.id} type="button" className={`style-chip${reference === style.id ? ' is-active' : ''}`} onClick={() => setReference(style.id)} title={`Export using ${style.id}.docx template`}>{style.name}</button>)}</span></div><p>Supports headings, lists, tables, code, links, and LaTeX math.</p></div></section>
+    <header className="topbar"><Brand /><div className="top-actions"><span className="welcome">{user.email || user.username}</span>{user.is_admin && <button className="secondary" onClick={() => setAdminOpen(true)}>Admin</button>}<span className="status"><i /> {saved ? 'Saved to notes' : 'Unsaved changes'}</span><button className="secondary" onClick={() => setEqOpen(v => !v)} title="Equation helper">{eqOpen ? '∑ Hide eq' : '∑ Equations'}</button><button className="theme-toggle" onClick={() => setDarkMode(v => !v)} title="Toggle dark mode">{darkMode ? '☀ Light' : '☾ Dark'}</button><button className="secondary" onClick={() => requestDocumentChange(signOut)}>Log out</button><button className="secondary" onClick={saveNote} disabled={busy}>＋ Save note</button><button className="export" onClick={exportDoc} disabled={busy || exportFeedback?.status === 'exporting' || !markdown.trim()}><span>↓</span>{exportFeedback?.status === 'exporting' ? 'Exporting…' : 'Export to Word'}</button></div></header>
+    {activity && <div className={`activity-toast is-${activity.status}`} role="status" aria-live="polite">
+      {['saving', 'exporting'].includes(activity.status) && <span className="loader" aria-hidden="true" />}
+      <span>{activity.message}</span>
+    </div>}
+    <section className="intro"><div><p className="eyebrow">MARKDOWN DOCUMENT STUDIO</p><h1>From plain text<br /><em>to polished pages.</em></h1><p className="subtitle">A focused writing space for turning Markdown into beautiful, editable Word documents.</p></div><div className="doc-info"><label>DOCUMENT NAME<input value={filename} onChange={e => updateFilename(e.target.value)} /><small>.docx</small></label><div className="doc-row"><span className="doc-info-label">REFERENCE STYLE</span><span className="style-row">{referenceStyles.map(style => <button key={style.id} type="button" className={`style-chip${reference === style.id ? ' is-active' : ''}`} onClick={() => setReference(style.id)} title={`Export using ${style.id}.docx template`}>{style.name}</button>)}</span></div><p>Supports headings, lists, tables, code, links, and LaTeX math.</p></div></section>
     <section className="app-area">
-      <aside className="sidebar"><button className="new-doc" onClick={newDocument}>＋ New markdown</button><div className="sidebar-tabs"><span>Notes</span><span>{notes.length}</span></div><div className="side-list">{notes.map(item => <div className="side-item" key={item.id}><button className="side-open" onClick={() => openDocument(item)}><strong>{item.title}</strong><small>{new Date(`${item.updated_at}Z`).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</small></button><button className="delete-note" onClick={e => deleteNote(e, item.id)} title="Delete note" aria-label={`Delete ${item.title}`}>×</button></div>)}{!notes.length && <p className="empty">No notes yet.</p>}</div></aside>
+      <aside className="sidebar"><button className="new-doc" onClick={() => requestDocumentChange(newDocument)}>＋ New markdown</button><div className="sidebar-tabs"><span>Notes</span><span>{notes.length}</span></div><div className="side-list">{notes.map(item => <div className="side-item" key={item.id}><button className="side-open" onClick={() => requestDocumentChange(() => openDocument(item))}><strong>{item.title}</strong><small>{new Date(`${item.updated_at}Z`).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</small></button><button className="delete-note" onClick={e => deleteNote(e, item.id)} title="Delete note" aria-label={`Delete ${item.title}`}>×</button></div>)}{!notes.length && <p className="empty">No notes yet.</p>}</div></aside>
       
       <div className="workspace">
         <div className="panel editor-panel">
@@ -781,7 +1282,8 @@ function App() {
           <MarkdownCodeEditor
             editorRef={editorRef}
             value={markdown}
-            onChange={e => { setMarkdown(e.target.value); setSaved(false) }}
+            findRange={findMatches[activeMatch] ?? null}
+            onChange={e => updateMarkdown(e.target.value)}
             onScrollSync={syncScroll}
           />
         </div>
@@ -797,7 +1299,7 @@ function App() {
                 <span className="toggle" /> Live scroll
               </label>
               <span className="hint">Live preview</span>
-              <button className="mini-export" onClick={exportDoc} disabled={busy || !markdown.trim()} title="Export from preview">↓ Export</button>
+              <button className="mini-export" onClick={exportDoc} disabled={busy || exportFeedback?.status === 'exporting' || !markdown.trim()} title="Export from preview">↓ Export</button>
               <button className="icon-button" title="Maximize workspace" onClick={() => setMaximized(v => !v)}>⛶</button>
             </span>
           </div>
@@ -805,10 +1307,32 @@ function App() {
         </div>
       </div>
     </section>
-    {error && <div className="error" role="alert">{error}</div>}{notice && <div className="notice" role="status">{notice}</div>}{adminOpen && <AdminPanel onClose={() => setAdminOpen(false)} />}
+    {error && <div className="error" role="alert">{error}</div>}{adminOpen && <AdminPanel onClose={() => setAdminOpen(false)} />}
+    {findOpen && <section className={`find-popup${replaceOpen ? ' is-replace' : ''}`} role="dialog" aria-label={replaceOpen ? 'Find and replace' : 'Find in document'}>
+      <div className="find-popup-top">
+        <input ref={findInputRef} className="find-popup-input" aria-label="Find in Markdown" placeholder="Find in document" value={findQuery} onChange={event => { setFindQuery(event.target.value); setActiveMatch(0); setReplaceMessage('') }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); selectFindMatch(activeMatch + (event.shiftKey ? -1 : 1)) } if (event.key === 'Escape') { setFindOpen(false); setReplaceOpen(false) } }} />
+        <span className="find-popup-count">{replaceMessage ? `${replaceMessage} · ${findMatches.length} left` : findMatches.length ? `${Math.min(activeMatch + 1, findMatches.length)} of ${findMatches.length}` : '0 matches'}</span>
+        <button type="button" className="find-popup-icon" onClick={() => selectFindMatch(activeMatch - 1)} disabled={!findMatches.length} aria-label="Previous match" title="Previous match">↑</button>
+        <button type="button" className="find-popup-icon" onClick={() => selectFindMatch(activeMatch + 1)} disabled={!findMatches.length} aria-label="Next match" title="Next match">↓</button>
+        <button type="button" className="find-popup-close" onClick={() => { setFindOpen(false); setReplaceOpen(false); editorRef.current?.focus() }} aria-label="Close find" title="Close">×</button>
+      </div>
+      {replaceOpen && <div className="find-popup-replace">
+        <input className="find-popup-input" aria-label="Replace with" placeholder="Replace with" value={replaceValue} onChange={event => setReplaceValue(event.target.value)} />
+        <button type="button" onClick={replaceCurrentMatch} disabled={!findMatches.length}>Replace</button>
+        <button type="button" onClick={replaceAllMatches} disabled={!findMatches.length}>All</button>
+      </div>}
+      <div className="find-popup-options">
+        <label><input type="checkbox" checked={matchCase} onChange={event => setMatchCase(event.target.checked)} /><span className="find-switch" />Match case</label>
+        <label><input type="checkbox" checked={wholeWord} onChange={event => setWholeWord(event.target.checked)} /><span className="find-switch" />Match whole word</label>
+      </div>
+    </section>}
+    {confirmAction && <div className="modal-backdrop" role="presentation"><section className="unsaved-dialog" role="alertdialog" aria-modal="true" aria-labelledby="unsaved-title" aria-describedby="unsaved-copy">
+      <p className="eyebrow">UNSAVED CHANGES</p><h2 id="unsaved-title">Keep your latest work?</h2><p id="unsaved-copy">This note has changes that have not been saved yet.</p>
+      <div className="unsaved-actions"><button className="secondary" onClick={() => setConfirmAction(null)}>Cancel</button><button className="discard-action" onClick={confirmDiscardAndContinue} disabled={saveFeedback?.status === 'saving'}>Discard</button><button className="export" onClick={confirmSaveAndContinue}>Save and continue</button></div>
+    </section></div>}
     {eqOpen && <EquationHelper onInsert={insertEq} onClose={() => setEqOpen(false)} />}
     {!eqOpen && <button className="eq-fab" onClick={() => setEqOpen(true)} title="Open Equation Studio">∑ fx</button>}
-    <footer><span>⌘ Enter to export · Esc to exit maximize</span><span>Powered by FastAPI + Pandoc + SQLite</span></footer>
+    <footer><span>Ctrl/Cmd+S save · N new · B bold · I italic · F find · H replace · E export</span><span>Powered by FastAPI + Pandoc + SQLite</span></footer>
   </main>
 }
 
