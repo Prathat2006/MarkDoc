@@ -11,7 +11,10 @@ use axum::{
     routing::{get, patch, post, put},
     Json, Router,
 };
-use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use pbkdf2::pbkdf2_hmac;
 use rand::{rngs::OsRng, RngCore};
 use regex::Regex;
@@ -61,6 +64,123 @@ fn save_export_file(path: String, contents: Vec<u8>) -> Result<serde_json::Value
     Ok(serde_json::json!({
         "path": output_path.to_string_lossy(),
         "bytesWritten": metadata.len()
+    }))
+}
+
+#[tauri::command]
+fn exit_application(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn get_theme_preference(app: tauri::AppHandle) -> Result<String, String> {
+    let path = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("theme-preference.txt");
+    match fs::read_to_string(path) {
+        Ok(theme) if theme.trim() == "dark" => Ok("dark".into()),
+        Ok(_) => Ok("light".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("light".into()),
+        Err(error) => Err(format!("Could not read theme preference: {error}")),
+    }
+}
+
+#[tauri::command]
+fn set_theme_preference(app: tauri::AppHandle, theme: String) -> Result<(), String> {
+    if theme != "dark" && theme != "light" {
+        return Err("Theme must be either dark or light.".into());
+    }
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    fs::write(directory.join("theme-preference.txt"), theme)
+        .map_err(|error| format!("Could not save theme preference: {error}"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DroppedImage {
+    file_name: String,
+    mime_type: String,
+    base64: String,
+}
+
+#[tauri::command]
+fn read_dropped_image(path: String) -> Result<DroppedImage, String> {
+    let path = PathBuf::from(path);
+    let mime_type = match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => return Err("Drop a PNG, JPEG, or WebP image into the editor.".into()),
+    };
+    let metadata =
+        fs::metadata(&path).map_err(|error| format!("Could not inspect dropped image: {error}"))?;
+    if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
+        return Err("Each dropped image must be 8 MB or smaller.".into());
+    }
+    let contents =
+        fs::read(&path).map_err(|error| format!("Could not read dropped image: {error}"))?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".into());
+    Ok(DroppedImage {
+        file_name,
+        mime_type: mime_type.into(),
+        base64: STANDARD.encode(contents),
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartupMarkdownFile {
+    file_name: String,
+    contents: String,
+}
+
+#[tauri::command]
+fn get_startup_markdown_file() -> Result<Option<StartupMarkdownFile>, String> {
+    let Some(path) = std::env::args_os().skip(1).map(PathBuf::from).find(|path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+            })
+            && path.is_file()
+    }) else {
+        return Ok(None);
+    };
+
+    let metadata = fs::metadata(&path)
+        .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?;
+    if metadata.len() > 32 * 1024 * 1024 {
+        return Err("Markdown files larger than 32 MB cannot be opened.".into());
+    }
+    let contents = fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "Could not read {} as UTF-8 Markdown: {error}",
+            path.display()
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("document.md")
+        .to_string();
+    Ok(Some(StartupMarkdownFile {
+        file_name,
+        contents,
     }))
 }
 
@@ -125,6 +245,18 @@ struct ExportRequest {
 }
 
 #[derive(Deserialize)]
+struct CustomReferenceStyleUpload {
+    name: String,
+    filename: String,
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct CustomReferenceStyleRename {
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct TikzPreviewRequest {
     source: String,
 }
@@ -180,13 +312,19 @@ struct FolderRequest {
 }
 
 #[derive(Deserialize)]
-struct StarRequest { starred: bool }
+struct StarRequest {
+    starred: bool,
+}
 
 #[derive(Deserialize)]
-struct FolderAssignment { folder_id: Option<i64> }
+struct FolderAssignment {
+    folder_id: Option<i64>,
+}
 
 #[derive(Deserialize)]
-struct SettingsRequest { settings: serde_json::Value }
+struct SettingsRequest {
+    settings: serde_json::Value,
+}
 
 fn now() -> i64 {
     SystemTime::now()
@@ -221,6 +359,14 @@ fn database(path: &FsPath) -> rusqlite::Result<Connection> {
              user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
              settings_json TEXT NOT NULL DEFAULT '{}',
              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+         );
+         CREATE TABLE IF NOT EXISTS custom_reference_styles (
+             style_id TEXT NOT NULL,
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             name TEXT NOT NULL COLLATE NOCASE,
+             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+             PRIMARY KEY (user_id, style_id),
+             UNIQUE (user_id, name)
          );
          CREATE TABLE IF NOT EXISTS notes (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -257,22 +403,33 @@ fn database(path: &FsPath) -> rusqlite::Result<Connection> {
          ",
     )?;
     let mut session_columns = connection.prepare("PRAGMA table_info(sessions)")?;
-    let session_column_names = session_columns.query_map([], |row| row.get::<_, String>(1))?
+    let session_column_names = session_columns
+        .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(session_columns);
-    if !session_column_names.iter().any(|column| column == "absolute_expires_at") {
-        connection.execute("ALTER TABLE sessions ADD COLUMN absolute_expires_at INTEGER", [])?;
+    if !session_column_names
+        .iter()
+        .any(|column| column == "absolute_expires_at")
+    {
+        connection.execute(
+            "ALTER TABLE sessions ADD COLUMN absolute_expires_at INTEGER",
+            [],
+        )?;
         connection.execute(
             "UPDATE sessions SET absolute_expires_at = created_at + ?1 WHERE absolute_expires_at IS NULL",
             [SESSION_MAX_TTL_SECONDS],
         )?;
     }
     let mut columns = connection.prepare("PRAGMA table_info(notes)")?;
-    let existing = columns.query_map([], |row| row.get::<_, String>(1))?
+    let existing = columns
+        .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(columns);
     if !existing.iter().any(|column| column == "starred") {
-        connection.execute("ALTER TABLE notes ADD COLUMN starred INTEGER NOT NULL DEFAULT 0", [])?;
+        connection.execute(
+            "ALTER TABLE notes ADD COLUMN starred INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
     }
     if !existing.iter().any(|column| column == "folder_id") {
         connection.execute("ALTER TABLE notes ADD COLUMN folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL", [])?;
@@ -460,11 +617,20 @@ fn current_user(connection: &Connection, headers: &HeaderMap) -> Result<User, Re
         )),
         Some((id, email, is_admin, false, absolute_expires_at)) => {
             let expires_at = (current_time + SESSION_TTL_SECONDS).min(absolute_expires_at);
-            connection.execute(
-                "UPDATE sessions SET expires_at = ?1 WHERE id_hash = ?2",
-                params![expires_at, session_hash(&token)],
-            ).map_err(|error| json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-            Ok(User { id, username: email.clone(), email, is_admin })
+            connection
+                .execute(
+                    "UPDATE sessions SET expires_at = ?1 WHERE id_hash = ?2",
+                    params![expires_at, session_hash(&token)],
+                )
+                .map_err(|error| {
+                    json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                })?;
+            Ok(User {
+                id,
+                username: email.clone(),
+                email,
+                is_admin,
+            })
         }
     }
 }
@@ -492,7 +658,9 @@ async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response 
     match current_user(&connection, &headers) {
         Ok(user) => {
             let mut response = Json(user).into_response();
-            if let Some(token) = session_cookie(&headers) { set_session_cookie(&mut response, &token); }
+            if let Some(token) = session_cookie(&headers) {
+                set_session_cookie(&mut response, &token);
+            }
             response
         }
         Err(response) => response,
@@ -730,10 +898,14 @@ async fn list_notes(State(state): State<AppState>, headers: HeaderMap) -> Respon
 
 const MAX_PASTED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EXPORT_IMAGE_BYTES: i64 = 64 * 1024 * 1024;
+const MAX_CUSTOM_TEMPLATE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CUSTOM_TEMPLATE_BODY_BYTES: usize = 30 * 1024 * 1024;
 
 fn asset_references(markdown: &str) -> Vec<String> {
-    let pattern = Regex::new(r"markdoc-asset://([A-Za-z0-9_-]{16,80})").expect("asset reference regex");
-    let code_pattern = Regex::new(r"```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`+[^`\n]*?`+").expect("asset code regex");
+    let pattern =
+        Regex::new(r"markdoc-asset://([A-Za-z0-9_-]{16,80})").expect("asset reference regex");
+    let code_pattern = Regex::new(r"```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`+[^`\n]*?`+")
+        .expect("asset code regex");
     let source = code_pattern.replace_all(markdown, "");
     let mut references = Vec::new();
     for captures in pattern.captures_iter(&source) {
@@ -747,7 +919,10 @@ fn asset_references(markdown: &str) -> Vec<String> {
 }
 
 fn valid_draft_id(draft_id: &str) -> bool {
-    (16..=80).contains(&draft_id.len()) && draft_id.chars().all(|character| character.is_ascii_alphanumeric() || character == '-')
+    (16..=80).contains(&draft_id.len())
+        && draft_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
 }
 
 fn validate_asset_references(
@@ -757,15 +932,29 @@ fn validate_asset_references(
     note_id: Option<i64>,
     draft_id: Option<&str>,
 ) -> Result<(), String> {
-    if references.is_empty() { return Ok(()); }
-    if note_id.is_some() == draft_id.is_some() { return Err("Image references need a valid note or draft".into()); }
-    if draft_id.is_some_and(|value| !valid_draft_id(value)) { return Err("Invalid local draft id".into()); }
+    if references.is_empty() {
+        return Ok(());
+    }
+    if note_id.is_some() == draft_id.is_some() {
+        return Err("Image references need a valid note or draft".into());
+    }
+    if draft_id.is_some_and(|value| !valid_draft_id(value)) {
+        return Err("Invalid local draft id".into());
+    }
     for asset_id in references {
-        let scope = connection.query_row(
-            "SELECT note_id, draft_id FROM note_assets WHERE id=?1 AND user_id=?2",
-            params![asset_id, user_id],
-            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?)),
-        ).optional().map_err(|error| error.to_string())?;
+        let scope = connection
+            .query_row(
+                "SELECT note_id, draft_id FROM note_assets WHERE id=?1 AND user_id=?2",
+                params![asset_id, user_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
         let belongs = scope.is_some_and(|(asset_note_id, asset_draft_id)| {
             if let Some(expected_note_id) = note_id {
                 asset_note_id == Some(expected_note_id)
@@ -773,7 +962,9 @@ fn validate_asset_references(
                 asset_note_id.is_none() && asset_draft_id.as_deref() == draft_id
             }
         });
-        if !belongs { return Err("An image in this note is missing or no longer belongs to it. Paste the image again.".into()); }
+        if !belongs {
+            return Err("An image in this note is missing or no longer belongs to it. Paste the image again.".into());
+        }
     }
     Ok(())
 }
@@ -785,17 +976,30 @@ fn validate_draft_save_references(
     draft_id: &str,
     note_id: i64,
 ) -> Result<(), String> {
-    if !valid_draft_id(draft_id) { return Err("Invalid local draft id".into()); }
+    if !valid_draft_id(draft_id) {
+        return Err("Invalid local draft id".into());
+    }
     for asset_id in references {
-        let scope = connection.query_row(
-            "SELECT note_id,draft_id FROM note_assets WHERE id=?1 AND user_id=?2",
-            params![asset_id, user_id],
-            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?)),
-        ).optional().map_err(|error| error.to_string())?;
+        let scope = connection
+            .query_row(
+                "SELECT note_id,draft_id FROM note_assets WHERE id=?1 AND user_id=?2",
+                params![asset_id, user_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
         let belongs = scope.is_some_and(|(asset_note_id, asset_draft_id)| {
-            asset_note_id == Some(note_id) || asset_note_id.is_none() && asset_draft_id.as_deref() == Some(draft_id)
+            asset_note_id == Some(note_id)
+                || asset_note_id.is_none() && asset_draft_id.as_deref() == Some(draft_id)
         });
-        if !belongs { return Err("An image in this note is missing or no longer belongs to it. Paste the image again.".into()); }
+        if !belongs {
+            return Err("An image in this note is missing or no longer belongs to it. Paste the image again.".into());
+        }
     }
     Ok(())
 }
@@ -815,25 +1019,55 @@ async fn create_note_asset(
     Json(payload): Json<ImageAssetRequest>,
 ) -> Response {
     if payload.note_id.is_some() == payload.draft_id.is_some() {
-        return json_error(StatusCode::BAD_REQUEST, "Choose the note or local draft that owns this image");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Choose the note or local draft that owns this image",
+        );
     }
-    if payload.draft_id.as_deref().is_some_and(|draft_id| !valid_draft_id(draft_id)) {
+    if payload
+        .draft_id
+        .as_deref()
+        .is_some_and(|draft_id| !valid_draft_id(draft_id))
+    {
         return json_error(StatusCode::BAD_REQUEST, "Invalid local draft id");
     }
     let data = match STANDARD.decode(&payload.data) {
         Ok(data) => data,
-        Err(_) => return json_error(StatusCode::BAD_REQUEST, "The clipboard image data is invalid"),
+        Err(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "The clipboard image data is invalid",
+            )
+        }
     };
     if data.is_empty() || data.len() > MAX_PASTED_IMAGE_BYTES {
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Each pasted image must be 8 MB or smaller");
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Each pasted image must be 8 MB or smaller",
+        );
     }
     if !image_signature_matches(&payload.mime_type, &data) {
-        return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Only valid PNG, JPEG, and WebP images can be pasted");
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Only valid PNG, JPEG, and WebP images can be pasted",
+        );
     }
-    let connection = match open_database(&state) { Ok(connection) => connection, Err(response) => return response };
-    let user = match current_user(&connection, &headers) { Ok(user) => user, Err(response) => return response };
+    let connection = match open_database(&state) {
+        Ok(connection) => connection,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
     if let Some(note_id) = payload.note_id {
-        let exists = connection.query_row("SELECT 1 FROM notes WHERE id=?1 AND user_id=?2", params![note_id, user.id], |_| Ok(())).optional();
+        let exists = connection
+            .query_row(
+                "SELECT 1 FROM notes WHERE id=?1 AND user_id=?2",
+                params![note_id, user.id],
+                |_| Ok(()),
+            )
+            .optional();
         match exists {
             Ok(Some(())) => {}
             Ok(None) => return json_error(StatusCode::NOT_FOUND, "Note not found"),
@@ -843,30 +1077,51 @@ async fn create_note_asset(
     let mut asset_note_id = payload.note_id;
     let mut asset_draft_id = payload.draft_id.clone();
     if asset_note_id.is_none() {
-        let saved_draft = connection.query_row(
-            "SELECT id FROM notes WHERE user_id=?1 AND local_draft_id=?2",
-            params![user.id, payload.draft_id],
-            |row| row.get::<_, i64>(0),
-        ).optional();
+        let saved_draft = connection
+            .query_row(
+                "SELECT id FROM notes WHERE user_id=?1 AND local_draft_id=?2",
+                params![user.id, payload.draft_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional();
         match saved_draft {
-            Ok(Some(note_id)) => { asset_note_id = Some(note_id); asset_draft_id = None; }
+            Ok(Some(note_id)) => {
+                asset_note_id = Some(note_id);
+                asset_draft_id = None;
+            }
             Ok(None) => {}
             Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
         }
     }
     if let Err(error) = connection.execute(
-        "DELETE FROM note_assets WHERE note_id IS NULL AND created_at < datetime('now', '-7 days')", [],
-    ) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
+        "DELETE FROM note_assets WHERE note_id IS NULL AND created_at < datetime('now', '-7 days')",
+        [],
+    ) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
     let asset_count = if let Some(note_id) = asset_note_id {
-        connection.query_row("SELECT COUNT(*) FROM note_assets WHERE user_id=?1 AND note_id=?2", params![user.id, note_id], |row| row.get::<_, i64>(0))
+        connection.query_row(
+            "SELECT COUNT(*) FROM note_assets WHERE user_id=?1 AND note_id=?2",
+            params![user.id, note_id],
+            |row| row.get::<_, i64>(0),
+        )
     } else {
-        connection.query_row("SELECT COUNT(*) FROM note_assets WHERE user_id=?1 AND note_id IS NULL AND draft_id=?2", params![user.id, asset_draft_id], |row| row.get::<_, i64>(0))
+        connection.query_row(
+            "SELECT COUNT(*) FROM note_assets WHERE user_id=?1 AND note_id IS NULL AND draft_id=?2",
+            params![user.id, asset_draft_id],
+            |row| row.get::<_, i64>(0),
+        )
     };
     let asset_count = match asset_count {
         Ok(count) => count,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    if asset_count >= 100 { return json_error(StatusCode::PAYLOAD_TOO_LARGE, "This note has reached the 100-image limit"); }
+    if asset_count >= 100 {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "This note has reached the 100-image limit",
+        );
+    }
     let mut random_id = [0u8; 24];
     OsRng.fill_bytes(&mut random_id);
     let asset_id = hex::encode(random_id);
@@ -886,22 +1141,41 @@ async fn read_note_asset(
     headers: HeaderMap,
 ) -> Response {
     if scope.note_id.is_some() == scope.draft_id.is_some() {
-        return json_error(StatusCode::BAD_REQUEST, "An image must be requested in its note or draft context");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "An image must be requested in its note or draft context",
+        );
     }
-    if asset_id.len() != 48 || !asset_id.chars().all(|character| character.is_ascii_hexdigit()) {
+    if asset_id.len() != 48
+        || !asset_id
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
         return json_error(StatusCode::NOT_FOUND, "Image not found");
     }
-    if scope.draft_id.as_deref().is_some_and(|draft_id| !valid_draft_id(draft_id)) {
+    if scope
+        .draft_id
+        .as_deref()
+        .is_some_and(|draft_id| !valid_draft_id(draft_id))
+    {
         return json_error(StatusCode::NOT_FOUND, "Image not found");
     }
-    let connection = match open_database(&state) { Ok(connection) => connection, Err(response) => return response };
-    let user = match current_user(&connection, &headers) { Ok(user) => user, Err(response) => return response };
+    let connection = match open_database(&state) {
+        Ok(connection) => connection,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
     let result = if let Some(note_id) = scope.note_id {
-        connection.query_row(
-            "SELECT mime_type,data FROM note_assets WHERE id=?1 AND user_id=?2 AND note_id=?3",
-            params![asset_id, user.id, note_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-        ).optional()
+        connection
+            .query_row(
+                "SELECT mime_type,data FROM note_assets WHERE id=?1 AND user_id=?2 AND note_id=?3",
+                params![asset_id, user.id, note_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
     } else {
         connection.query_row(
             "SELECT mime_type,data FROM note_assets WHERE id=?1 AND user_id=?2 AND note_id IS NULL AND draft_id=?3",
@@ -915,7 +1189,9 @@ async fn read_note_asset(
             .header(header::CONTENT_TYPE, mime_type)
             .header(header::CACHE_CONTROL, "private, max-age=3600")
             .body(Body::from(data))
-            .unwrap_or_else(|error| json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
+            .unwrap_or_else(|error| {
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+            }),
         Ok(None) => json_error(StatusCode::NOT_FOUND, "Image not found in this note"),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
@@ -954,22 +1230,37 @@ async fn create_note(
         Ok(transaction) => transaction,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    if payload.draft_id.as_deref().is_some_and(|draft_id| !valid_draft_id(draft_id)) {
+    if payload
+        .draft_id
+        .as_deref()
+        .is_some_and(|draft_id| !valid_draft_id(draft_id))
+    {
         return json_error(StatusCode::BAD_REQUEST, "Invalid local draft id");
     }
     let existing_note_id = if let Some(draft_id) = payload.draft_id.as_deref() {
-        match transaction.query_row(
-            "SELECT id FROM notes WHERE user_id=?1 AND local_draft_id=?2",
-            params![user.id, draft_id],
-            |row| row.get::<_, i64>(0),
-        ).optional() {
+        match transaction
+            .query_row(
+                "SELECT id FROM notes WHERE user_id=?1 AND local_draft_id=?2",
+                params![user.id, draft_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+        {
             Ok(value) => value,
             Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
         }
-    } else { None };
+    } else {
+        None
+    };
     let note_id = if let Some(note_id) = existing_note_id {
         if let Some(draft_id) = payload.draft_id.as_deref() {
-            if let Err(error) = validate_draft_save_references(&transaction, &references, user.id, draft_id, note_id) {
+            if let Err(error) = validate_draft_save_references(
+                &transaction,
+                &references,
+                user.id,
+                draft_id,
+                note_id,
+            ) {
                 return json_error(StatusCode::BAD_REQUEST, error);
             }
         }
@@ -979,13 +1270,21 @@ async fn create_note(
         ) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
         note_id
     } else {
-        if let Err(error) = validate_asset_references(&transaction, &references, user.id, None, payload.draft_id.as_deref()) {
+        if let Err(error) = validate_asset_references(
+            &transaction,
+            &references,
+            user.id,
+            None,
+            payload.draft_id.as_deref(),
+        ) {
             return json_error(StatusCode::BAD_REQUEST, error);
         }
         if let Err(error) = transaction.execute(
             "INSERT INTO notes (user_id,title,markdown,local_draft_id) VALUES (?1,?2,?3,?4)",
             params![user.id, title, markdown, payload.draft_id],
-        ) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
+        ) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
         transaction.last_insert_rowid()
     };
     if let Some(draft_id) = payload.draft_id.as_deref() {
@@ -994,25 +1293,33 @@ async fn create_note(
             params![note_id, user.id, draft_id],
         ) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
     }
-    let existing_assets = match transaction.prepare("SELECT id FROM note_assets WHERE user_id=?1 AND note_id=?2") {
-        Ok(mut statement) => match statement.query_map(params![user.id, note_id], |row| row.get::<_, String>(0)) {
-            Ok(rows) => rows.collect::<rusqlite::Result<Vec<_>>>(),
+    let existing_assets =
+        match transaction.prepare("SELECT id FROM note_assets WHERE user_id=?1 AND note_id=?2") {
+            Ok(mut statement) => match statement
+                .query_map(params![user.id, note_id], |row| row.get::<_, String>(0))
+            {
+                Ok(rows) => rows.collect::<rusqlite::Result<Vec<_>>>(),
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
-        },
-        Err(error) => Err(error),
-    };
+        };
     let existing_assets = match existing_assets {
         Ok(assets) => assets,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
     for asset_id in existing_assets {
         if !references.contains(&asset_id) {
-            if let Err(error) = transaction.execute("DELETE FROM note_assets WHERE id=?1 AND user_id=?2", params![asset_id, user.id]) {
+            if let Err(error) = transaction.execute(
+                "DELETE FROM note_assets WHERE id=?1 AND user_id=?2",
+                params![asset_id, user.id],
+            ) {
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
             }
         }
     }
-    if let Err(error) = transaction.commit() { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
+    if let Err(error) = transaction.commit() {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
     note_by_id(&connection, note_id, user.id)
 }
 
@@ -1045,7 +1352,9 @@ async fn update_note(
         Ok(transaction) => transaction,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    if let Err(error) = validate_asset_references(&transaction, &references, user.id, Some(note_id), None) {
+    if let Err(error) =
+        validate_asset_references(&transaction, &references, user.id, Some(note_id), None)
+    {
         return json_error(StatusCode::BAD_REQUEST, error);
     }
     let updated = match transaction.execute(
@@ -1056,26 +1365,36 @@ async fn update_note(
         Ok(rows) => rows,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    if updated == 0 { return json_error(StatusCode::NOT_FOUND, "Note not found"); }
-    let existing_assets = match transaction.prepare("SELECT id FROM note_assets WHERE user_id=?1 AND note_id=?2") {
-        Ok(mut statement) => match statement.query_map(params![user.id, note_id], |row| row.get::<_, String>(0)) {
-            Ok(rows) => rows.collect::<rusqlite::Result<Vec<_>>>(),
+    if updated == 0 {
+        return json_error(StatusCode::NOT_FOUND, "Note not found");
+    }
+    let existing_assets =
+        match transaction.prepare("SELECT id FROM note_assets WHERE user_id=?1 AND note_id=?2") {
+            Ok(mut statement) => match statement
+                .query_map(params![user.id, note_id], |row| row.get::<_, String>(0))
+            {
+                Ok(rows) => rows.collect::<rusqlite::Result<Vec<_>>>(),
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
-        },
-        Err(error) => Err(error),
-    };
+        };
     let existing_assets = match existing_assets {
         Ok(assets) => assets,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
     for asset_id in existing_assets {
         if !references.contains(&asset_id) {
-            if let Err(error) = transaction.execute("DELETE FROM note_assets WHERE id=?1 AND user_id=?2", params![asset_id, user.id]) {
+            if let Err(error) = transaction.execute(
+                "DELETE FROM note_assets WHERE id=?1 AND user_id=?2",
+                params![asset_id, user.id],
+            ) {
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
             }
         }
     }
-    if let Err(error) = transaction.commit() { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
+    if let Err(error) = transaction.commit() {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
     note_by_id(&connection, note_id, user.id)
 }
 
@@ -1126,43 +1445,111 @@ async fn delete_note(
 }
 
 async fn list_folders(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let connection = match open_database(&state) { Ok(value) => value, Err(response) => return response };
-    let user = match current_user(&connection, &headers) { Ok(value) => value, Err(response) => return response };
+    let connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     let mut statement = match connection.prepare("SELECT id,user_id,name,parent_id,created_at,updated_at FROM folders WHERE user_id=?1 ORDER BY name COLLATE NOCASE,id") {
         Ok(value) => value, Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    let rows = match statement.query_map([user.id], |row| Ok(Folder {
-        id: row.get(0)?, user_id: row.get(1)?, name: row.get(2)?, parent_id: row.get(3)?, created_at: row.get(4)?, updated_at: row.get(5)?,
-    })) { Ok(value) => value, Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()) };
+    let rows = match statement.query_map([user.id], |row| {
+        Ok(Folder {
+            id: row.get(0)?,
+            user_id: row.get(1)?,
+            name: row.get(2)?,
+            parent_id: row.get(3)?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+        })
+    }) {
+        Ok(value) => value,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
     let mut folders = Vec::new();
-    for row in rows { match row { Ok(folder) => folders.push(folder), Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()) } }
+    for row in rows {
+        match row {
+            Ok(folder) => folders.push(folder),
+            Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        }
+    }
     Json(folders).into_response()
 }
 
-fn valid_folder_parent(connection: &Connection, user_id: i64, folder_id: Option<i64>, parent_id: Option<i64>) -> Result<(), Response> {
-    let Some(parent) = parent_id else { return Ok(()) };
-    let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)", params![parent,user_id], |row| row.get(0)).unwrap_or(false);
-    if !exists { return Err(json_error(StatusCode::NOT_FOUND, "Parent folder not found")); }
+fn valid_folder_parent(
+    connection: &Connection,
+    user_id: i64,
+    folder_id: Option<i64>,
+    parent_id: Option<i64>,
+) -> Result<(), Response> {
+    let Some(parent) = parent_id else {
+        return Ok(());
+    };
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)",
+            params![parent, user_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return Err(json_error(StatusCode::NOT_FOUND, "Parent folder not found"));
+    }
     if let Some(folder) = folder_id {
         let cycle: bool = connection.query_row(
             "WITH RECURSIVE tree(id) AS (SELECT id FROM folders WHERE id=?1 AND user_id=?2 UNION ALL SELECT f.id FROM folders f JOIN tree t ON f.parent_id=t.id WHERE f.user_id=?2) SELECT EXISTS(SELECT 1 FROM tree WHERE id=?3)",
             params![folder,user_id,parent], |row| row.get(0),
         ).unwrap_or(false);
-        if cycle { return Err(json_error(StatusCode::BAD_REQUEST, "A folder cannot be moved inside itself")); }
+        if cycle {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "A folder cannot be moved inside itself",
+            ));
+        }
     }
     Ok(())
 }
 
-async fn create_folder(State(state): State<AppState>, headers: HeaderMap, Json(payload): Json<FolderRequest>) -> Response {
-    let connection = match open_database(&state) { Ok(value) => value, Err(response) => return response };
-    let user = match current_user(&connection, &headers) { Ok(value) => value, Err(response) => return response };
+async fn create_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<FolderRequest>,
+) -> Response {
+    let connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     let name = payload.name.trim();
-    if name.is_empty() || name.chars().count() > 80 { return json_error(StatusCode::UNPROCESSABLE_ENTITY, "Folder name must be 1 to 80 characters"); }
-    if let Err(response) = valid_folder_parent(&connection,user.id,None,payload.parent_id) { return response; }
+    if name.is_empty() || name.chars().count() > 80 {
+        return json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Folder name must be 1 to 80 characters",
+        );
+    }
+    if let Err(response) = valid_folder_parent(&connection, user.id, None, payload.parent_id) {
+        return response;
+    }
     let duplicate: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE user_id=?1 AND parent_id IS ?2 AND name=?3 COLLATE NOCASE)", params![user.id,payload.parent_id,name], |row| row.get(0)).unwrap_or(false);
-    if duplicate { return json_error(StatusCode::CONFLICT, "A folder with that name already exists here"); }
-    if let Err(error) = connection.execute("INSERT INTO folders(user_id,name,parent_id) VALUES(?1,?2,?3)", params![user.id,name,payload.parent_id]) { return json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()); }
-    folder_by_id(&connection,connection.last_insert_rowid(),user.id)
+    if duplicate {
+        return json_error(
+            StatusCode::CONFLICT,
+            "A folder with that name already exists here",
+        );
+    }
+    if let Err(error) = connection.execute(
+        "INSERT INTO folders(user_id,name,parent_id) VALUES(?1,?2,?3)",
+        params![user.id, name, payload.parent_id],
+    ) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+    folder_by_id(&connection, connection.last_insert_rowid(), user.id)
 }
 
 fn folder_by_id(connection: &Connection, id: i64, user_id: i64) -> Response {
@@ -1171,52 +1558,178 @@ fn folder_by_id(connection: &Connection, id: i64, user_id: i64) -> Response {
     }
 }
 
-async fn update_folder(State(state): State<AppState>, Path(id): Path<i64>, headers: HeaderMap, Json(payload): Json<FolderRequest>) -> Response {
-    let connection = match open_database(&state) { Ok(value) => value, Err(response) => return response };
-    let user = match current_user(&connection,&headers) { Ok(value) => value, Err(response) => return response };
-    let name=payload.name.trim();
-    if name.is_empty() || name.chars().count()>80 { return json_error(StatusCode::UNPROCESSABLE_ENTITY,"Folder name must be 1 to 80 characters"); }
-    let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)",params![id,user.id],|row|row.get(0)).unwrap_or(false);
-    if !exists { return json_error(StatusCode::NOT_FOUND,"Folder not found"); }
-    if let Err(response)=valid_folder_parent(&connection,user.id,Some(id),payload.parent_id) { return response; }
+async fn update_folder(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(payload): Json<FolderRequest>,
+) -> Response {
+    let connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let name = payload.name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Folder name must be 1 to 80 characters",
+        );
+    }
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)",
+            params![id, user.id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return json_error(StatusCode::NOT_FOUND, "Folder not found");
+    }
+    if let Err(response) = valid_folder_parent(&connection, user.id, Some(id), payload.parent_id) {
+        return response;
+    }
     let duplicate: bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE user_id=?1 AND id<>?2 AND parent_id IS ?3 AND name=?4 COLLATE NOCASE)",params![user.id,id,payload.parent_id,name],|row|row.get(0)).unwrap_or(false);
-    if duplicate { return json_error(StatusCode::CONFLICT,"A folder with that name already exists here"); }
+    if duplicate {
+        return json_error(
+            StatusCode::CONFLICT,
+            "A folder with that name already exists here",
+        );
+    }
     match connection.execute("UPDATE folders SET name=?1,parent_id=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND user_id=?4",params![name,payload.parent_id,id,user.id]) { Ok(_) => folder_by_id(&connection,id,user.id), Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()) }
 }
 
-async fn delete_folder(State(state): State<AppState>, Path(id): Path<i64>, headers: HeaderMap) -> Response {
-    let mut connection=match open_database(&state){Ok(value)=>value,Err(response)=>return response};
-    let user=match current_user(&connection,&headers){Ok(value)=>value,Err(response)=>return response};
-    let exists: bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)",params![id,user.id],|row|row.get(0)).unwrap_or(false);
-    if !exists { return json_error(StatusCode::NOT_FOUND,"Folder not found"); }
-    let transaction=match connection.transaction(){Ok(value)=>value,Err(error)=>return json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())};
+async fn delete_folder(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    let mut connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)",
+            params![id, user.id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return json_error(StatusCode::NOT_FOUND, "Folder not found");
+    }
+    let transaction = match connection.transaction() {
+        Ok(value) => value,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
     let delete_notes=transaction.execute(
         "WITH RECURSIVE folder_tree(id) AS (SELECT id FROM folders WHERE id=?1 AND user_id=?2 UNION ALL SELECT child.id FROM folders child JOIN folder_tree parent ON child.parent_id=parent.id WHERE child.user_id=?2) DELETE FROM notes WHERE user_id=?2 AND folder_id IN (SELECT id FROM folder_tree)",
         params![id,user.id],
     );
-    if let Err(error)=delete_notes { return json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()); }
+    if let Err(error) = delete_notes {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
     let delete_folders=transaction.execute(
         "WITH RECURSIVE folder_tree(id) AS (SELECT id FROM folders WHERE id=?1 AND user_id=?2 UNION ALL SELECT child.id FROM folders child JOIN folder_tree parent ON child.parent_id=parent.id WHERE child.user_id=?2) DELETE FROM folders WHERE user_id=?2 AND id IN (SELECT id FROM folder_tree)",
         params![id,user.id],
     );
-    if let Err(error)=delete_folders { return json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string()); }
-    match transaction.commit(){Ok(())=>Json(serde_json::json!({"status":"deleted"})).into_response(),Err(error)=>json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
+    if let Err(error) = delete_folders {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+    match transaction.commit() {
+        Ok(()) => Json(serde_json::json!({"status":"deleted"})).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
-async fn set_note_star(State(state): State<AppState>, Path(id): Path<i64>, headers: HeaderMap, Json(payload): Json<StarRequest>) -> Response {
-    let connection=match open_database(&state){Ok(value)=>value,Err(response)=>return response}; let user=match current_user(&connection,&headers){Ok(value)=>value,Err(response)=>return response};
-    match connection.execute("UPDATE notes SET starred=?1 WHERE id=?2 AND user_id=?3",params![payload.starred as i64,id,user.id]){Ok(0)=>json_error(StatusCode::NOT_FOUND,"Note not found"),Ok(_)=>note_by_id(&connection,id,user.id),Err(error)=>json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
+async fn set_note_star(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(payload): Json<StarRequest>,
+) -> Response {
+    let connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match connection.execute(
+        "UPDATE notes SET starred=?1 WHERE id=?2 AND user_id=?3",
+        params![payload.starred as i64, id, user.id],
+    ) {
+        Ok(0) => json_error(StatusCode::NOT_FOUND, "Note not found"),
+        Ok(_) => note_by_id(&connection, id, user.id),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
-async fn set_note_folder(State(state): State<AppState>, Path(id): Path<i64>, headers: HeaderMap, Json(payload): Json<FolderAssignment>) -> Response {
-    let connection=match open_database(&state){Ok(value)=>value,Err(response)=>return response}; let user=match current_user(&connection,&headers){Ok(value)=>value,Err(response)=>return response};
-    if let Some(folder)=payload.folder_id { let exists:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)",params![folder,user.id],|row|row.get(0)).unwrap_or(false); if !exists{return json_error(StatusCode::NOT_FOUND,"Folder not found");} }
-    match connection.execute("UPDATE notes SET folder_id=?1 WHERE id=?2 AND user_id=?3",params![payload.folder_id,id,user.id]){Ok(0)=>json_error(StatusCode::NOT_FOUND,"Note not found"),Ok(_)=>note_by_id(&connection,id,user.id),Err(error)=>json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
+async fn set_note_folder(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(payload): Json<FolderAssignment>,
+) -> Response {
+    let connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let Some(folder) = payload.folder_id {
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND user_id=?2)",
+                params![folder, user.id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !exists {
+            return json_error(StatusCode::NOT_FOUND, "Folder not found");
+        }
+    }
+    match connection.execute(
+        "UPDATE notes SET folder_id=?1 WHERE id=?2 AND user_id=?3",
+        params![payload.folder_id, id, user.id],
+    ) {
+        Ok(0) => json_error(StatusCode::NOT_FOUND, "Note not found"),
+        Ok(_) => note_by_id(&connection, id, user.id),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
-async fn mark_note_open(State(state): State<AppState>, Path(id): Path<i64>, headers: HeaderMap) -> Response {
-    let connection=match open_database(&state){Ok(value)=>value,Err(response)=>return response}; let user=match current_user(&connection,&headers){Ok(value)=>value,Err(response)=>return response};
-    match connection.execute("UPDATE notes SET last_opened_at=CURRENT_TIMESTAMP WHERE id=?1 AND user_id=?2",params![id,user.id]){Ok(0)=>json_error(StatusCode::NOT_FOUND,"Note not found"),Ok(_)=>Json(serde_json::json!({"status":"opened"})).into_response(),Err(error)=>json_error(StatusCode::INTERNAL_SERVER_ERROR,error.to_string())}
+async fn mark_note_open(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    let connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match connection.execute(
+        "UPDATE notes SET last_opened_at=CURRENT_TIMESTAMP WHERE id=?1 AND user_id=?2",
+        params![id, user.id],
+    ) {
+        Ok(0) => json_error(StatusCode::NOT_FOUND, "Note not found"),
+        Ok(_) => Json(serde_json::json!({"status":"opened"})).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
 async fn reference_styles(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1228,7 +1741,7 @@ async fn reference_styles(State(state): State<AppState>, headers: HeaderMap) -> 
         Ok(user) => user,
         Err(response) => return response,
     };
-    let mut styles = match fs::read_dir(state.references.as_ref()) {
+    let bundled = match fs::read_dir(state.references.as_ref()) {
         Ok(entries) => entries
             .filter_map(Result::ok)
             .filter_map(|entry| {
@@ -1243,11 +1756,347 @@ async fn reference_styles(State(state): State<AppState>, headers: HeaderMap) -> 
             .collect::<Vec<_>>(),
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    styles.sort();
+    let mut styles = bundled
+        .into_iter()
+        .map(|id| serde_json::json!({ "id": id, "name": id, "custom": false }))
+        .collect::<Vec<_>>();
+    let custom = match connection.prepare("SELECT style_id,name FROM custom_reference_styles WHERE user_id=?1 ORDER BY name COLLATE NOCASE") {
+        Ok(mut statement) => match statement.query_map([user.id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+            Ok(rows) => rows.collect::<rusqlite::Result<Vec<_>>>(),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    match custom {
+        Ok(rows) => styles.extend(
+            rows.into_iter()
+                .map(|(id, name)| serde_json::json!({ "id": id, "name": name, "custom": true })),
+        ),
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
     Json(serde_json::json!({
-        "styles": styles.iter().map(|id| serde_json::json!({ "id": id, "name": id })).collect::<Vec<_>>()
+        "styles": styles
     }))
     .into_response()
+}
+
+fn clean_reference_style_name(value: &str) -> Result<String, Response> {
+    let name = value
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        return Err(json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "A template name is required",
+        ));
+    }
+    Ok(name.chars().take(60).collect())
+}
+
+fn custom_reference_directory(database: &FsPath, user_id: i64) -> PathBuf {
+    database
+        .parent()
+        .unwrap_or_else(|| FsPath::new("."))
+        .join("custom-reference-styles")
+        .join(user_id.to_string())
+}
+
+fn installed_reference_style_ids(
+    connection: &Connection,
+    references: &FsPath,
+    user_id: i64,
+) -> Result<Vec<String>, String> {
+    let mut styles = fs::read_dir(references)
+        .map_err(|error| error.to_string())?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            (path.is_file()
+                && path.extension().is_some_and(|extension| {
+                    extension.to_string_lossy().eq_ignore_ascii_case("docx")
+                }))
+            .then(|| path.file_stem()?.to_str().map(str::to_owned))
+            .flatten()
+        })
+        .collect::<Vec<_>>();
+    let mut statement = connection.prepare("SELECT style_id FROM custom_reference_styles WHERE user_id=?1 ORDER BY name COLLATE NOCASE")
+        .map_err(|error| error.to_string())?;
+    let custom = statement
+        .query_map([user_id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    styles.extend(
+        custom
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?,
+    );
+    Ok(styles)
+}
+
+fn bundled_reference_name_exists(references: &FsPath, name: &str) -> bool {
+    fs::read_dir(references)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && path.extension().is_some_and(|extension| {
+                    extension.to_string_lossy().eq_ignore_ascii_case("docx")
+                })
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+        })
+}
+
+fn custom_style_token(style_id: &str) -> Option<&str> {
+    let token = style_id.strip_prefix("custom-")?;
+    (token.len() == 32
+        && token
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase()))
+    .then_some(token)
+}
+
+fn read_zip_u16(data: &[u8], offset: usize) -> Option<usize> {
+    Some(u16::from_le_bytes(data.get(offset..offset + 2)?.try_into().ok()?) as usize)
+}
+
+fn read_zip_u32(data: &[u8], offset: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize)
+}
+
+fn validate_docx_package(data: &[u8]) -> Result<(), String> {
+    if data.is_empty() || data.len() > MAX_CUSTOM_TEMPLATE_BYTES {
+        return Err("DOCX templates must be 20 MB or smaller".into());
+    }
+    let tail_start = data.len().saturating_sub(22 + 65_535);
+    let eocd = data[tail_start..]
+        .windows(4)
+        .rposition(|window| window == b"PK\x05\x06")
+        .map(|offset| tail_start + offset)
+        .ok_or("Choose a valid Word DOCX template")?;
+    if eocd + 22 > data.len() {
+        return Err("Choose a valid Word DOCX template".into());
+    }
+    let disk = read_zip_u16(data, eocd + 4).ok_or("Invalid DOCX package")?;
+    let directory_disk = read_zip_u16(data, eocd + 6).ok_or("Invalid DOCX package")?;
+    let disk_entries = read_zip_u16(data, eocd + 8).ok_or("Invalid DOCX package")?;
+    let entries = read_zip_u16(data, eocd + 10).ok_or("Invalid DOCX package")?;
+    let directory_size = read_zip_u32(data, eocd + 12).ok_or("Invalid DOCX package")?;
+    let directory_offset = read_zip_u32(data, eocd + 16).ok_or("Invalid DOCX package")?;
+    let directory_overflows = directory_offset
+        .checked_add(directory_size)
+        .map_or(true, |end| end > eocd);
+    if disk != 0
+        || directory_disk != 0
+        || disk_entries != entries
+        || entries > 4096
+        || entries == u16::MAX as usize
+        || directory_size == u32::MAX as usize
+        || directory_offset == u32::MAX as usize
+        || directory_overflows
+    {
+        return Err("This DOCX package uses an unsupported or invalid ZIP layout".into());
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut offset = directory_offset;
+    let directory_end = directory_offset + directory_size;
+    let mut total_uncompressed = 0usize;
+    for _ in 0..entries {
+        if offset + 46 > directory_end || data.get(offset..offset + 4) != Some(&b"PK\x01\x02"[..]) {
+            return Err("This DOCX package has an invalid directory".into());
+        }
+        let flags = read_zip_u16(data, offset + 8).ok_or("Invalid DOCX package")?;
+        let compressed_size = read_zip_u32(data, offset + 20).ok_or("Invalid DOCX package")?;
+        let uncompressed_size = read_zip_u32(data, offset + 24).ok_or("Invalid DOCX package")?;
+        let name_len = read_zip_u16(data, offset + 28).ok_or("Invalid DOCX package")?;
+        let extra_len = read_zip_u16(data, offset + 30).ok_or("Invalid DOCX package")?;
+        let comment_len = read_zip_u16(data, offset + 32).ok_or("Invalid DOCX package")?;
+        let local_offset = read_zip_u32(data, offset + 42).ok_or("Invalid DOCX package")?;
+        let name_start = offset + 46;
+        let entry_end = name_start + name_len + extra_len + comment_len;
+        let local_name_len = read_zip_u16(data, local_offset + 26).ok_or("Invalid DOCX package")?;
+        let local_extra_len =
+            read_zip_u16(data, local_offset + 28).ok_or("Invalid DOCX package")?;
+        let file_data_start = local_offset
+            .checked_add(30 + local_name_len + local_extra_len)
+            .ok_or("Invalid DOCX package")?;
+        let file_data_end = file_data_start
+            .checked_add(compressed_size)
+            .ok_or("Invalid DOCX package")?;
+        if entry_end > directory_end
+            || flags & 1 != 0
+            || compressed_size == u32::MAX as usize
+            || uncompressed_size == u32::MAX as usize
+            || local_offset + 30 > directory_offset
+            || data.get(local_offset..local_offset + 4) != Some(&b"PK\x03\x04"[..])
+            || file_data_end > directory_offset
+        {
+            return Err("This DOCX package contains an invalid or encrypted entry".into());
+        }
+        let name = String::from_utf8_lossy(
+            data.get(name_start..name_start + name_len)
+                .ok_or("Invalid DOCX package")?,
+        )
+        .into_owned();
+        total_uncompressed = total_uncompressed
+            .checked_add(uncompressed_size)
+            .ok_or("Invalid DOCX package size")?;
+        if total_uncompressed > 100 * 1024 * 1024 {
+            return Err("This DOCX template expands beyond the allowed size".into());
+        }
+        names.insert(name);
+        offset = entry_end;
+    }
+    if !names.contains("[Content_Types].xml")
+        || !names.contains("word/document.xml")
+        || !names.contains("word/styles.xml")
+    {
+        return Err("This file is not a valid Word DOCX template".into());
+    }
+    Ok(())
+}
+
+async fn upload_reference_style(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CustomReferenceStyleUpload>,
+) -> Response {
+    if !payload.filename.to_ascii_lowercase().ends_with(".docx") {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Upload a .docx reference template",
+        );
+    }
+    let name = match clean_reference_style_name(&payload.name) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let data = match STANDARD.decode(&payload.data) {
+        Ok(data) => data,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "The template upload is invalid"),
+    };
+    if let Err(error) = validate_docx_package(&data) {
+        return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, error);
+    }
+    let connection = match open_database(&state) {
+        Ok(connection) => connection,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    if bundled_reference_name_exists(state.references.as_ref(), &name) {
+        return json_error(
+            StatusCode::CONFLICT,
+            "A bundled template already uses that name",
+        );
+    }
+    let mut token_bytes = [0_u8; 16];
+    OsRng.fill_bytes(&mut token_bytes);
+    let token = hex::encode(token_bytes);
+    let style_id = format!("custom-{token}");
+    let directory = custom_reference_directory(state.database.as_ref(), user.id);
+    if let Err(error) = fs::create_dir_all(&directory) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+    let destination = directory.join(format!("{token}.docx"));
+    let temporary = directory.join(format!(".{token}.upload"));
+    if let Err(error) = fs::write(&temporary, data) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+    if let Err(error) = fs::rename(&temporary, &destination) {
+        let _ = fs::remove_file(&temporary);
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+    match connection.execute(
+        "INSERT INTO custom_reference_styles (style_id,user_id,name) VALUES (?1,?2,?3)",
+        params![style_id, user.id, name],
+    ) {
+        Ok(_) => {
+            Json(serde_json::json!({"id": style_id, "name": name, "custom": true})).into_response()
+        }
+        Err(error) => {
+            let _ = fs::remove_file(destination);
+            json_error(StatusCode::CONFLICT, error.to_string())
+        }
+    }
+}
+
+async fn rename_reference_style(
+    State(state): State<AppState>,
+    Path(style_id): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<CustomReferenceStyleRename>,
+) -> Response {
+    if custom_style_token(&style_id).is_none() {
+        return json_error(StatusCode::NOT_FOUND, "Custom template not found");
+    }
+    let name = match clean_reference_style_name(&payload.name) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let connection = match open_database(&state) {
+        Ok(connection) => connection,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    if bundled_reference_name_exists(state.references.as_ref(), &name) {
+        return json_error(
+            StatusCode::CONFLICT,
+            "A bundled template already uses that name",
+        );
+    }
+    match connection.execute(
+        "UPDATE custom_reference_styles SET name=?1 WHERE user_id=?2 AND style_id=?3",
+        params![name, user.id, style_id],
+    ) {
+        Ok(0) => json_error(StatusCode::NOT_FOUND, "Custom template not found"),
+        Ok(_) => {
+            Json(serde_json::json!({"id": style_id, "name": name, "custom": true})).into_response()
+        }
+        Err(error) => json_error(StatusCode::CONFLICT, error.to_string()),
+    }
+}
+
+async fn delete_reference_style(
+    State(state): State<AppState>,
+    Path(style_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = custom_style_token(&style_id) else {
+        return json_error(StatusCode::NOT_FOUND, "Custom template not found");
+    };
+    let connection = match open_database(&state) {
+        Ok(connection) => connection,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    match connection.execute(
+        "DELETE FROM custom_reference_styles WHERE user_id=?1 AND style_id=?2",
+        params![user.id, style_id],
+    ) {
+        Ok(0) => return json_error(StatusCode::NOT_FOUND, "Custom template not found"),
+        Ok(_) => {}
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+    let _ = fs::remove_file(
+        custom_reference_directory(state.database.as_ref(), user.id).join(format!("{token}.docx")),
+    );
+    Json(serde_json::json!({"status":"deleted"})).into_response()
 }
 
 fn default_user_settings() -> serde_json::Value {
@@ -1264,57 +2113,161 @@ fn default_user_settings() -> serde_json::Value {
     })
 }
 
-fn normalize_user_settings(value: serde_json::Value) -> serde_json::Value {
+fn normalize_user_settings(
+    value: serde_json::Value,
+    available_styles: &[String],
+) -> serde_json::Value {
     let mut settings = default_user_settings();
     if let (Some(target), Some(source)) = (settings.as_object_mut(), value.as_object()) {
-        for key in ["quick_reference_styles", "equation_studio_enabled", "line_numbers_enabled", "new_note_base", "new_note_numbering", "new_note_joiner", "autosave_enabled", "autosave_interval_seconds", "layout_mode"] {
-            if let Some(value) = source.get(key) { target.insert(key.to_owned(), value.clone()); }
+        for key in [
+            "quick_reference_styles",
+            "equation_studio_enabled",
+            "line_numbers_enabled",
+            "new_note_base",
+            "new_note_numbering",
+            "new_note_joiner",
+            "autosave_enabled",
+            "autosave_interval_seconds",
+            "layout_mode",
+        ] {
+            if let Some(value) = source.get(key) {
+                target.insert(key.to_owned(), value.clone());
+            }
         }
     }
-    let requested = settings.get("quick_reference_styles").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    let requested = settings
+        .get("quick_reference_styles")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let mut styles = Vec::new();
     for style in requested.iter().filter_map(serde_json::Value::as_str) {
-        if !styles.iter().any(|existing: &String| existing == style) && styles.len() < 6 { styles.push(style.to_owned()); }
+        if available_styles.iter().any(|available| available == style)
+            && !styles.iter().any(|existing: &String| existing == style)
+            && styles.len() < 6
+        {
+            styles.push(style.to_owned());
+        }
     }
-    if styles.is_empty() { styles = vec!["Default".to_owned(), "Quad".to_owned(), "round".to_owned()]; }
+    if styles.is_empty() {
+        styles = ["Default", "Quad", "round"]
+            .into_iter()
+            .filter(|style| available_styles.iter().any(|available| available == style))
+            .map(str::to_owned)
+            .take(6)
+            .collect();
+    }
     settings["quick_reference_styles"] = serde_json::json!(styles);
-    for key in ["equation_studio_enabled", "line_numbers_enabled", "new_note_numbering", "autosave_enabled"] {
+    for key in [
+        "equation_studio_enabled",
+        "line_numbers_enabled",
+        "new_note_numbering",
+        "autosave_enabled",
+    ] {
         if !settings.get(key).is_some_and(serde_json::Value::is_boolean) {
             settings[key] = default_user_settings()[key].clone();
         }
     }
     for (key, fallback, limit) in [("new_note_base", "Notes", 60), ("new_note_joiner", "-", 4)] {
-        let value = settings.get(key).and_then(serde_json::Value::as_str).unwrap_or(fallback);
-        let clean = value.chars().filter(|character| !character.is_control() && !matches!(*character, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).take(limit).collect::<String>();
-        settings[key] = serde_json::Value::String(if key == "new_note_base" && clean.trim().is_empty() { fallback.to_owned() } else { clean });
+        let value = settings
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(fallback);
+        let clean = value
+            .chars()
+            .filter(|character| {
+                !character.is_control()
+                    && !matches!(
+                        *character,
+                        '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                    )
+            })
+            .take(limit)
+            .collect::<String>();
+        settings[key] =
+            serde_json::Value::String(if key == "new_note_base" && clean.trim().is_empty() {
+                fallback.to_owned()
+            } else {
+                clean
+            });
     }
-    let interval = settings.get("autosave_interval_seconds").and_then(serde_json::Value::as_i64).unwrap_or(10).clamp(5, 3600);
+    let interval = settings
+        .get("autosave_interval_seconds")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(10)
+        .clamp(5, 3600);
     settings["autosave_interval_seconds"] = serde_json::json!(interval);
-    if !matches!(settings.get("layout_mode").and_then(serde_json::Value::as_str), Some("auto" | "one" | "two")) {
+    if !matches!(
+        settings
+            .get("layout_mode")
+            .and_then(serde_json::Value::as_str),
+        Some("auto" | "one" | "two")
+    ) {
         settings["layout_mode"] = serde_json::json!("auto");
     }
     settings
 }
 
 async fn get_user_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let connection = match open_database(&state) { Ok(value) => value, Err(response) => return response };
-    let user = match current_user(&connection, &headers) { Ok(value) => value, Err(response) => return response };
-    let stored = match connection.query_row(
-        "SELECT settings_json FROM user_preferences WHERE user_id=?1", [user.id], |row| row.get::<_, String>(0)
-    ).optional() {
+    let connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let stored = match connection
+        .query_row(
+            "SELECT settings_json FROM user_preferences WHERE user_id=?1",
+            [user.id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    {
         Ok(value) => value,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    let settings = normalize_user_settings(stored.and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
-        .filter(serde_json::Value::is_object).unwrap_or_else(default_user_settings));
+    let available =
+        match installed_reference_style_ids(&connection, state.references.as_ref(), user.id) {
+            Ok(styles) => styles,
+            Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+        };
+    let settings = normalize_user_settings(
+        stored
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(default_user_settings),
+        &available,
+    );
     Json(serde_json::json!({"settings": settings})).into_response()
 }
 
-async fn update_user_settings(State(state): State<AppState>, headers: HeaderMap, Json(payload): Json<SettingsRequest>) -> Response {
-    if !payload.settings.is_object() { return json_error(StatusCode::UNPROCESSABLE_ENTITY, "Settings must be an object"); }
-    let connection = match open_database(&state) { Ok(value) => value, Err(response) => return response };
-    let user = match current_user(&connection, &headers) { Ok(value) => value, Err(response) => return response };
-    let settings = normalize_user_settings(payload.settings);
+async fn update_user_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<SettingsRequest>,
+) -> Response {
+    if !payload.settings.is_object() {
+        return json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Settings must be an object",
+        );
+    }
+    let connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let user = match current_user(&connection, &headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let available =
+        match installed_reference_style_ids(&connection, state.references.as_ref(), user.id) {
+            Ok(styles) => styles,
+            Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+        };
+    let settings = normalize_user_settings(payload.settings, &available);
     let serialized = match serde_json::to_string(&settings) {
         Ok(value) => value,
         Err(error) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
@@ -1413,30 +2366,21 @@ async fn export_document(
         Ok(connection) => connection,
         Err(response) => return response,
     };
-    if let Err(response) = current_user(&connection, &headers) {
-        return response;
-    }
+    let user = match current_user(&connection, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
     if payload.markdown.is_empty() || payload.markdown.len() > 2_000_000 {
         return json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Markdown must contain between 1 and 2000000 bytes",
         );
     }
-    let style_ids = match fs::read_dir(state.references.as_ref()) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let path = entry.path();
-                (path.is_file()
-                    && path.extension().is_some_and(|extension| {
-                        extension.to_string_lossy().eq_ignore_ascii_case("docx")
-                    }))
-                .then(|| path.file_stem()?.to_str().map(str::to_owned))
-                .flatten()
-            })
-            .collect::<Vec<_>>(),
-        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
-    };
+    let style_ids =
+        match installed_reference_style_ids(&connection, state.references.as_ref(), user.id) {
+            Ok(styles) => styles,
+            Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+        };
     if !style_ids.iter().any(|style| style == &payload.reference) {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -1446,6 +2390,19 @@ async fn export_document(
             ),
         );
     }
+    let custom_reference_doc = if let Some(token) = custom_style_token(&payload.reference) {
+        let path = custom_reference_directory(state.database.as_ref(), user.id)
+            .join(format!("{token}.docx"));
+        if !path.is_file() {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "Custom reference template file is missing",
+            );
+        }
+        Some(path)
+    } else {
+        None
+    };
     let asset_ids = asset_references(&payload.markdown);
     let mut assets = std::collections::HashMap::new();
     if !asset_ids.is_empty() {
@@ -1459,17 +2416,22 @@ async fn export_document(
             return json_error(StatusCode::BAD_REQUEST, error);
         }
         let total_bytes = match asset_ids.iter().try_fold(0i64, |total, asset_id| {
-            connection.query_row(
-                "SELECT byte_size FROM note_assets WHERE id=?1 AND user_id=?2",
-                params![asset_id, user.id],
-                |row| row.get::<_, i64>(0),
-            ).map(|size| total + size)
+            connection
+                .query_row(
+                    "SELECT byte_size FROM note_assets WHERE id=?1 AND user_id=?2",
+                    params![asset_id, user.id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|size| total + size)
         }) {
             Ok(total) => total,
             Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
         };
         if total_bytes > MAX_EXPORT_IMAGE_BYTES {
-            return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Images in this export exceed the 64 MB limit");
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Images in this export exceed the 64 MB limit",
+            );
         }
         for asset_id in asset_ids {
             match connection.query_row(
@@ -1477,8 +2439,12 @@ async fn export_document(
                 params![asset_id, user.id],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
             ) {
-                Ok(asset) => { assets.insert(asset_id, asset); }
-                Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+                Ok(asset) => {
+                    assets.insert(asset_id, asset);
+                }
+                Err(error) => {
+                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                }
             }
         }
     }
@@ -1490,6 +2456,7 @@ async fn export_document(
             markdown: &payload.markdown,
             filename: &payload.filename,
             reference: &payload.reference,
+            custom_reference_doc: custom_reference_doc.as_deref(),
             assets: &assets,
             references: &references,
             tools: &tools,
@@ -1627,12 +2594,25 @@ fn api_router(state: AppState) -> Router {
         .route("/api/assets", post(create_note_asset))
         .route("/api/assets/{asset_id}", get(read_note_asset))
         .route("/api/folders", get(list_folders).post(create_folder))
-        .route("/api/folders/{folder_id}", put(update_folder).delete(delete_folder))
-        .route("/api/reference-styles", get(reference_styles))
-        .route("/api/settings", get(get_user_settings).put(update_user_settings))
+        .route(
+            "/api/folders/{folder_id}",
+            put(update_folder).delete(delete_folder),
+        )
+        .route(
+            "/api/reference-styles",
+            get(reference_styles).post(upload_reference_style),
+        )
+        .route(
+            "/api/reference-styles/{style_id}",
+            put(rename_reference_style).delete(delete_reference_style),
+        )
+        .route(
+            "/api/settings",
+            get(get_user_settings).put(update_user_settings),
+        )
         .route("/api/render-tikz", post(render_tikz_preview))
         .route("/api/export", post(export_document))
-        .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_CUSTOM_TEMPLATE_BODY_BYTES))
         .with_state(state.clone());
     let static_files = ServeDir::new(state.frontend.as_ref())
         .not_found_service(ServeFile::new(state.frontend.join("index.html")));
@@ -1729,7 +2709,14 @@ fn app_paths(
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![save_export_file])
+        .invoke_handler(tauri::generate_handler![
+            save_export_file,
+            get_startup_markdown_file,
+            exit_application,
+            read_dropped_image,
+            get_theme_preference,
+            set_theme_preference
+        ])
         .setup(|app| {
             let (database_path, references, frontend, puppeteer_config) = app_paths(app.handle())?;
             if let Some(parent) = database_path.parent() {

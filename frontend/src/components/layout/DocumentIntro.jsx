@@ -16,7 +16,7 @@ export default function DocumentIntro({ filename, onFilenameChange, reference, r
                 type="button"
                 className={`style-chip${reference === style.id ? ' is-active' : ''}`}
                 onClick={() => onReferenceChange(style.id)}
-                title={`Export using ${style.id}.docx template`}
+                title={`Export using ${style.name} template`}
               >
                 {style.name}
               </button>

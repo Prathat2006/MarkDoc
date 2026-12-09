@@ -21,7 +21,59 @@ export default function NotesSidebar({
   const [accountSection, setAccountSection] = useState(null)
   const [dropTarget, setDropTarget] = useState(null)
   const folderMenuRef = useRef(null)
+  const noteDragRef = useRef(null)
+  const suppressNoteClickRef = useRef(false)
   const initializedFolders = useRef(false)
+
+  useEffect(() => {
+    const targetAtPoint = (x, y) => {
+      const element = document.elementFromPoint(x, y)
+      const folder = element?.closest('[data-drop-folder-id]')
+      if (folder) return { kind: 'folder', id: Number(folder.dataset.dropFolderId) }
+      if (element?.closest('[data-drop-general]')) return { kind: 'general', id: null }
+      return null
+    }
+    const move = event => {
+      const drag = noteDragRef.current
+      if (!drag || drag.pointerId !== event.pointerId) return
+      if (!drag.active && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 7) return
+      drag.active = true
+      drag.target = targetAtPoint(event.clientX, event.clientY)
+      const nextTarget = drag.target?.kind === 'folder' ? `folder-${drag.target.id}` : drag.target?.kind || null
+      setDropTarget(current => current === nextTarget ? current : nextTarget)
+      event.preventDefault()
+    }
+    const finish = event => {
+      const drag = noteDragRef.current
+      if (!drag || drag.pointerId !== event.pointerId) return
+      if (drag.active) {
+        suppressNoteClickRef.current = true
+        window.setTimeout(() => { suppressNoteClickRef.current = false }, 0)
+        const target = targetAtPoint(event.clientX, event.clientY)
+        if (target?.kind === 'folder' && Number(drag.note.folder_id) !== target.id) {
+          onMoveNote(drag.note, target.id)
+          setExpanded(previous => new Set([...previous, target.id]))
+        } else if (target?.kind === 'general' && drag.note.folder_id != null) {
+          onMoveNote(drag.note, null)
+        }
+      }
+      noteDragRef.current = null
+      setDropTarget(null)
+    }
+    const cancel = event => {
+      if (noteDragRef.current?.pointerId !== event.pointerId) return
+      noteDragRef.current = null
+      setDropTarget(null)
+    }
+    document.addEventListener('pointermove', move, { passive: false })
+    document.addEventListener('pointerup', finish)
+    document.addEventListener('pointercancel', cancel)
+    return () => {
+      document.removeEventListener('pointermove', move)
+      document.removeEventListener('pointerup', finish)
+      document.removeEventListener('pointercancel', cancel)
+    }
+  }, [onMoveNote])
 
   useEffect(() => {
     const expandParents = event => setExpanded(previous => new Set([
@@ -106,11 +158,17 @@ export default function NotesSidebar({
 
   function renderNote(item, depth = 0) {
     return <div className={`side-item ${Number(activeNoteId) === Number(item.id) ? 'selected' : ''}`} style={{ '--note-depth': depth }} key={item.id}>
-      <button className="side-open" draggable onDragStart={event => {
-        event.dataTransfer.effectAllowed = 'move'
-        event.dataTransfer.setData('application/x-markdoc-note', String(item.id))
-        event.dataTransfer.setData('text/plain', String(item.id))
-      }} onDragEnd={() => setDropTarget(null)} onClick={() => onOpen(item)}>
+      <button className="side-open" onPointerDown={event => {
+        if (event.button !== 0) return
+        noteDragRef.current = { note: item, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, active: false }
+      }} onClick={event => {
+        if (suppressNoteClickRef.current) {
+          suppressNoteClickRef.current = false
+          event.preventDefault()
+          return
+        }
+        onOpen(item)
+      }}>
         <strong>{item.title}</strong><small>{dateLabel(item.updated_at)}</small>
       </button>
       <button className={`note-star ${item.starred ? 'is-starred' : ''}`} onClick={() => onToggleStar(item)} title={item.starred ? 'Remove from starred' : 'Add to starred'} aria-label={item.starred ? `Unstar ${item.title}` : `Star ${item.title}`}>{item.starred ? '★' : '☆'}</button>
@@ -125,17 +183,18 @@ export default function NotesSidebar({
     const isExpanded = expanded.has(Number(folder.id))
     const directNotes = visibleNotes.filter(note => Number(note.folder_id) === Number(folder.id))
     return <div className="folder-tree-node" key={folder.id}>
-      <div className="folder-row" style={{ '--folder-depth': depth }}>
-        <button className={`folder-select ${dropTarget === `folder-${folder.id}` ? 'drag-over' : ''}`} onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(`folder-${folder.id}`) }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget(null) }} onDrop={event => {
+      <div className={`folder-row ${dropTarget === `folder-${folder.id}` ? 'drag-over' : ''}`} style={{ '--folder-depth': depth }} data-drop-folder-id={folder.id} onDragEnter={event => { event.preventDefault(); event.stopPropagation(); setDropTarget(`folder-${folder.id}`) }} onDragOver={event => { event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = 'move'; setDropTarget(`folder-${folder.id}`) }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget(null) }} onDrop={event => {
           event.preventDefault()
-          const noteId = Number(event.dataTransfer.getData('application/x-markdoc-note') || event.dataTransfer.getData('text/plain'))
+          event.stopPropagation()
+          const noteId = Number(event.dataTransfer.getData('text/plain') || event.dataTransfer.getData('application/x-markdoc-note'))
           const note = notes.find(item => Number(item.id) === noteId)
           if (note && Number(note.folder_id) !== Number(folder.id)) {
             onMoveNote(note, Number(folder.id))
             setExpanded(previous => new Set([...previous, Number(folder.id)]))
           }
           setDropTarget(null)
-        }} onClick={() => toggleFolder(folder.id)} title={`${isExpanded ? 'Collapse' : 'Expand'} ${folder.name} · Drop a note here to move it`} aria-expanded={isExpanded}>
+        }}>
+        <button className={`folder-select ${dropTarget === `folder-${folder.id}` ? 'drag-over' : ''}`} onClick={() => toggleFolder(folder.id)} title={`${isExpanded ? 'Collapse' : 'Expand'} ${folder.name} · Drop a note here to move it`} aria-expanded={isExpanded}>
           {isExpanded ? <MdExpandMore className="folder-disclosure-icon" aria-hidden="true" /> : <MdKeyboardArrowRight className="folder-disclosure-icon" aria-hidden="true" />}
           <MdOutlineFolderOpen className="folder-icon" aria-hidden="true" /><span className="folder-name">{folder.name}</span>
         </button>
@@ -186,9 +245,9 @@ export default function NotesSidebar({
         <div className="folder-heading"><span>Folders</span><button onClick={() => onCreateFolder(null)} title="Create folder" aria-label="Create folder">＋</button></div>
         <div className="sidebar-library">
           {tree.map(folder => renderFolder(folder))}
-          <section className={`general-section ${dropTarget === 'general' ? 'drag-over' : ''}`} aria-label="General notes" onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget('general') }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget(null) }} onDrop={event => {
+          <section className={`general-section ${dropTarget === 'general' ? 'drag-over' : ''}`} data-drop-general="true" aria-label="General notes" onDragEnter={event => { event.preventDefault(); setDropTarget('general') }} onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget('general') }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDropTarget(null) }} onDrop={event => {
             event.preventDefault()
-            const noteId = Number(event.dataTransfer.getData('application/x-markdoc-note') || event.dataTransfer.getData('text/plain'))
+            const noteId = Number(event.dataTransfer.getData('text/plain') || event.dataTransfer.getData('application/x-markdoc-note'))
             const note = notes.find(item => Number(item.id) === noteId)
             if (note && note.folder_id != null) onMoveNote(note, null)
             setDropTarget(null)

@@ -2,6 +2,34 @@
 
 All notable changes to MarkDoc are documented here. Releases use the `vMAJOR.MINOR.PATCH` Git tag format. GitHub Release pages are the canonical place to download desktop installers.
 
+## [2.0.0] - 2026-12-09
+
+### Added
+
+- A redesigned workspace with a notes and folders sidebar, document outline navigation, bookmarks, and editor line numbers.
+- Markdown editing shortcuts and expanded editing controls, including find and replace, autosave, and configurable document naming.
+- Image insertion from the clipboard or by dropping PNG, JPEG, and WebP files into the editor.
+- Custom Word template management: install, rename, delete, and add DOCX reference templates to quick styles.
+- Opening `.md` and `.markdown` files from the app or Windows file associations.
+- A settings panel for editor, workspace, theme, and export preferences.
+
+### Improved
+
+- Notes and drafts are easier to organize and resume, with folders, starred notes, and clearer save and close behavior.
+- Desktop image drops and file opening use native Windows/Tauri events for more reliable handling.
+
+### Fixed
+
+- Dark theme selection now persists across desktop app restarts. Tauri stores the theme in its stable application data directory, since the app's loopback server uses a different port on each launch.
+- Confirmed app exits are handled by the native Tauri process.
+- Note dragging uses pointer tracking for reliable moves into folders and General in the Tauri WebView.
+- Theme preference storage errors in browser mode no longer prevent the editor from loading.
+
+### Release assets
+
+- `MarkDoc_2.0.0_x64-setup.exe` — NSIS installer.
+- `MarkDoc_2.0.0_x64_en-US.msi` — Windows Installer package.
+
 ## [1.0.9] - 2026-11-02
 
 ### Fixed

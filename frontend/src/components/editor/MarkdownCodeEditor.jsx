@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { renderBackdropHtml } from '../../lib/editorHighlight.js'
 import { escapeHtml } from '../../lib/html.js'
 
@@ -6,10 +8,20 @@ import { escapeHtml } from '../../lib/html.js'
  * VS Code-style syntax-highlighted Markdown Editor
  */
 const PASTABLE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp'])
+const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp'])
+
+function isSupportedImagePath(path) {
+  const extension = path.split(/[\\/]/).at(-1)?.split('.').at(-1)?.toLowerCase()
+  return IMAGE_EXTENSIONS.has(extension)
+}
 
 export default function MarkdownCodeEditor({ value, onChange, onScrollSync, editorRef, findRange, lineNumbers = false, scrollToOffsetRef, onPasteImages, onPasteError }) {
   const backdropRef = useRef(null)
+  const containerRef = useRef(null)
+  const nativeDropHandlersRef = useRef(null)
+  const nativeImageDragRef = useRef(false)
   const [scrollTop, setScrollTop] = useState(0)
+  const [imageDragOver, setImageDragOver] = useState(false)
   const numberedLines = useMemo(() => (value || '').split('\n'), [value])
 
   // Highlight markdown syntax via the CommonMark AST (exact-offset overlay)
@@ -139,21 +151,11 @@ export default function MarkdownCodeEditor({ value, onChange, onScrollSync, edit
     ta.dispatchEvent(new Event('input', { bubbles: true }))
   }
 
-  const handlePaste = event => {
-    const clipboard = event.clipboardData
-    if (!onPasteImages || !clipboard?.items) return
-    const imageFiles = Array.from(clipboard.items)
-      .filter(item => item.kind === 'file' && PASTABLE_IMAGE_TYPES.has(item.type.toLowerCase()))
-      .map(item => item.getAsFile())
-      .filter(Boolean)
-    if (!imageFiles.length) return
-
-    event.preventDefault()
-    const textarea = event.currentTarget
+  const insertImageFiles = (imageFiles, textarea, clipboardText = '') => {
+    if (!onPasteImages || !imageFiles.length) return
     const sourceSnapshot = textarea.value
     const selectionStart = textarea.selectionStart
     const selectionEnd = textarea.selectionEnd
-    const clipboardText = clipboard.getData('text/plain')
 
     Promise.resolve(onPasteImages(imageFiles)).then(references => {
       if (!textarea.isConnected || textarea.value !== sourceSnapshot) {
@@ -172,8 +174,109 @@ export default function MarkdownCodeEditor({ value, onChange, onScrollSync, edit
     }).catch(error => onPasteError?.(error?.message || 'Could not paste the clipboard image.'))
   }
 
+  const handlePaste = event => {
+    const clipboard = event.clipboardData
+    if (!onPasteImages || !clipboard?.items) return
+    const imageFiles = Array.from(clipboard.items)
+      .filter(item => item.kind === 'file' && PASTABLE_IMAGE_TYPES.has(item.type.toLowerCase()))
+      .map(item => item.getAsFile())
+      .filter(Boolean)
+    if (!imageFiles.length) return
+
+    event.preventDefault()
+    insertImageFiles(imageFiles, event.currentTarget, clipboard.getData('text/plain'))
+  }
+
+  const droppedImageFiles = dataTransfer => {
+    if (!dataTransfer) return []
+    const fromItems = Array.from(dataTransfer.items || [])
+      .filter(item => item.kind === 'file' && PASTABLE_IMAGE_TYPES.has(item.type.toLowerCase()))
+      .map(item => item.getAsFile())
+      .filter(Boolean)
+    if (fromItems.length) return fromItems
+    return Array.from(dataTransfer.files || []).filter(file => PASTABLE_IMAGE_TYPES.has(file.type.toLowerCase()))
+  }
+
+  const handleDragOver = event => {
+    const containsFiles = Array.from(event.dataTransfer?.items || []).some(item => item.kind === 'file') || Boolean(event.dataTransfer?.files?.length)
+    if (!containsFiles) return
+    event.preventDefault()
+    const imageFiles = droppedImageFiles(event.dataTransfer)
+    event.dataTransfer.dropEffect = imageFiles.length ? 'copy' : 'none'
+    setImageDragOver(imageFiles.length > 0)
+  }
+
+  const handleDrop = event => {
+    const containsFiles = Array.from(event.dataTransfer?.items || []).some(item => item.kind === 'file') || Boolean(event.dataTransfer?.files?.length)
+    if (!containsFiles) return
+    const imageFiles = droppedImageFiles(event.dataTransfer)
+    event.preventDefault()
+    event.stopPropagation()
+    setImageDragOver(false)
+    if (!imageFiles.length) {
+      onPasteError?.('Drop a PNG, JPEG, or WebP image into the editor.')
+      return
+    }
+    if (editorRef.current) insertImageFiles(imageFiles, editorRef.current)
+  }
+
+  nativeDropHandlersRef.current = { insertImageFiles, onPasteError }
+
+  useEffect(() => {
+    if (!isTauri()) return undefined
+    let unlisten
+    let disposed = false
+    const isOverEditor = position => {
+      const scale = window.devicePixelRatio || 1
+      const element = document.elementFromPoint(position.x / scale, position.y / scale)
+      return Boolean(element && containerRef.current?.contains(element))
+    }
+    getCurrentWindow().onDragDropEvent(async event => {
+      const payload = event.payload
+      if (payload.type === 'leave') {
+        nativeImageDragRef.current = false
+        setImageDragOver(false)
+        return
+      }
+      if (payload.type === 'enter') {
+        nativeImageDragRef.current = payload.paths.some(isSupportedImagePath)
+        setImageDragOver(nativeImageDragRef.current && isOverEditor(payload.position))
+        return
+      }
+      if (payload.type === 'over') {
+        setImageDragOver(nativeImageDragRef.current && isOverEditor(payload.position))
+        return
+      }
+      const imagePaths = payload.paths.filter(isSupportedImagePath)
+      const shouldInsert = nativeImageDragRef.current && imagePaths.length > 0 && isOverEditor(payload.position)
+      nativeImageDragRef.current = false
+      setImageDragOver(false)
+      if (!shouldInsert) return
+      try {
+        if (imagePaths.length > 5) throw new Error('Drop up to five images at a time.')
+        const files = []
+        for (const path of imagePaths) {
+          const image = await invoke('read_dropped_image', { path })
+          const bytes = Uint8Array.from(atob(image.base64), character => character.charCodeAt(0))
+          files.push(new File([bytes], image.fileName, { type: image.mimeType }))
+        }
+        const textarea = editorRef.current
+        if (textarea) nativeDropHandlersRef.current?.insertImageFiles(files, textarea)
+      } catch (error) {
+        nativeDropHandlersRef.current?.onPasteError?.(error?.message || 'Could not read the dropped image.')
+      }
+    }).then(removeListener => {
+      if (disposed) removeListener()
+      else unlisten = removeListener
+    }).catch(error => nativeDropHandlersRef.current?.onPasteError?.(error?.message || 'Could not enable image file drops.'))
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [editorRef])
+
   return (
-    <div className={`syntax-editor-container ${lineNumbers ? 'has-line-numbers' : ''}`}>
+    <div ref={containerRef} className={`syntax-editor-container ${lineNumbers ? 'has-line-numbers' : ''} ${imageDragOver ? 'image-drag-over' : ''}`} onDragEnter={handleDragOver} onDragOver={handleDragOver} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setImageDragOver(false) }} onDrop={handleDrop}>
       {lineNumbers && <div className="syntax-line-numbers" aria-hidden="true"><pre style={{ transform: `translateY(-${scrollTop}px)` }}>{numberedLines.map((_, index) => <span className="syntax-line-number" key={index}>{index + 1}</span>)}</pre></div>}
       {/* Visual highlighted layer */}
       <pre ref={backdropRef} className="syntax-backdrop" aria-hidden="true">

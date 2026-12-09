@@ -167,7 +167,7 @@ Add direct clipboard-image pasting to the existing Markdown editor. Pasted pictu
 
 Implement the deferred 3.5.4 work alongside custom reference-template support: support left/center/right image alignment and augment bundled and user templates with persistent MarkDoc alignment styles. Verify actual DOCX output and visual alignment in Python/web and Tauri separately.
 
-## Level 4 — Custom reference templates
+## Level 4 — Custom reference templates 🚧 In progress
 
 ### 4.1 Upload and manage DOCX reference files
 
@@ -176,6 +176,8 @@ Implement the deferred 3.5.4 work alongside custom reference-template support: s
 - Add local template listing and management routes in the supported runtimes. Ensure the export resolver can choose either a bundled style or a locally uploaded style without accepting arbitrary filesystem paths.
 - Show **Default**, **Quad**, and user-named templates in the home quick chips subject to the Level 3 six-chip preference. All installed templates remain available in settings/the full picker; removing a template falls back to a valid selection.
 - Export through the existing Pandoc `--reference-doc` pipeline. The template controls Word styles/layout that Pandoc supports; uploading a DOCX is not a promise to reproduce every Word feature or arbitrary font installation on the receiving computer.
+
+**Implementation status:** The first Level 4 slice adds local upload, DOCX package validation, per-user storage, rename/delete APIs, settings management, quick-style selection, and Pandoc selection for both FastAPI and Tauri. Image alignment and persistent alignment styles remain pending; runtime validation is also pending.
 
 ### Level 4 completion criteria
 

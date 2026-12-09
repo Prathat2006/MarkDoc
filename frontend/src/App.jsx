@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { createDraftId, readDraft } from './lib/draft.js'
 import { cleanupLatexBlocks } from './lib/latex.js'
@@ -102,6 +103,7 @@ export default function App() {
   const documentKeyRef = useRef(0)
   const closeAllowedRef = useRef(false)
   const saveNoteRef = useRef(null)
+  const startupMarkdownHandledRef = useRef(false)
   markdownRef.current = markdown
   filenameRef.current = filename
   noteIdRef.current = noteId
@@ -151,6 +153,14 @@ export default function App() {
       loadStyles()
     }
   }, [user, loadNotes, loadFolders, loadStyles])
+
+  useEffect(() => {
+    if (!user || startupMarkdownHandledRef.current) return
+    startupMarkdownHandledRef.current = true
+    invoke('get_startup_markdown_file').then(file => {
+      if (file) requestDocumentChange(() => openMarkdownText(file.contents, file.fileName))
+    }).catch(error => setError(`Could not open the Markdown file: ${error}`))
+  }, [user])
 
   useEffect(() => {
     if (!user || !notesLoaded || preferencesLoading || initialDraft || noteId || dirtyRef.current || filenameRef.current !== 'my-document') return
@@ -232,13 +242,21 @@ export default function App() {
     else action()
   }
 
+  async function exitApplication() {
+    closeAllowedRef.current = true
+    try {
+      await invoke('exit_application')
+    } catch {
+      try { await getCurrentWindow().close() } catch {}
+    }
+  }
+
   async function confirmSaveAndContinue() {
     const action = confirmAction
     if (!action) return
     if (action.kind === 'close' && !dirtyRef.current) {
       setConfirmAction(null)
-      closeAllowedRef.current = true
-      await getCurrentWindow().close()
+      await exitApplication()
       return
     }
     const didSave = await saveNote()
@@ -246,8 +264,7 @@ export default function App() {
     setConfirmAction(null)
     if (action.kind === 'navigate') action.action()
     if (action.kind === 'close') {
-      closeAllowedRef.current = true
-      await getCurrentWindow().close()
+      await exitApplication()
     }
   }
 
@@ -257,8 +274,7 @@ export default function App() {
     setConfirmAction(null)
     if (action.kind === 'navigate') action.action()
     if (action.kind === 'close') {
-      closeAllowedRef.current = true
-      await getCurrentWindow().close()
+      await exitApplication()
     }
   }
 
@@ -358,6 +374,24 @@ export default function App() {
     setError('')
   }
 
+  function openMarkdownText(contents, name) {
+    const nextDraftId = createDraftId()
+    draftIdRef.current = nextDraftId
+    setDraftId(nextDraftId)
+    resetDocumentState(contents, name.replace(/\.(md|markdown)$/i, ''), null, false)
+    dirtyRef.current = true
+    setError('')
+  }
+
+  async function openMarkdownFile(file) {
+    try {
+      const contents = await file.text()
+      requestDocumentChange(() => openMarkdownText(contents, file.name))
+    } catch (error) {
+      setError(`Could not read ${file.name}: ${error.message}`)
+    }
+  }
+
   async function uploadPastedImages(files) {
     if (files.length > 5) throw new Error('Paste up to five images at a time.')
     const scope = noteIdRef.current != null
@@ -389,6 +423,45 @@ export default function App() {
       : noteIdRef.current != null || draftIdRef.current !== scope.draft_id
     if (scopeChanged) throw new Error('The note changed while the image was being stored. Paste the image again in the current note.')
     return references
+  }
+
+  async function uploadReferenceStyle(file, name) {
+    if (!file || !file.name.toLowerCase().endsWith('.docx')) throw new Error('Choose a .docx Word template.')
+    if (file.size > 20 * 1024 * 1024) throw new Error('DOCX templates must be 20 MB or smaller.')
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    let binary = ''
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)))
+    }
+    const response = await fetch('/api/reference-styles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, filename: file.name, data: btoa(binary) }),
+    })
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(result.detail || 'Could not install this reference template.')
+    await loadStyles()
+    return result
+  }
+
+  async function renameReferenceStyle(styleId, name) {
+    const response = await fetch(`/api/reference-styles/${encodeURIComponent(styleId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    })
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(result.detail || 'Could not rename this reference template.')
+    await loadStyles()
+    return result
+  }
+
+  async function deleteReferenceStyle(styleId) {
+    const response = await fetch(`/api/reference-styles/${encodeURIComponent(styleId)}`, { method: 'DELETE' })
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(result.detail || 'Could not delete this reference template.')
+    await loadStyles()
+    return true
   }
 
   async function notesRequest(url, options, success) {
@@ -568,6 +641,7 @@ export default function App() {
     <main className={`shell ${sidebarCollapsed ? 'sidebar-is-collapsed' : 'sidebar-is-expanded'} ${maximized ? 'is-maximized' : ''} ${previewFocus ? 'is-preview-focus' : ''}`}>
       <TopBar
         onSave={saveNote}
+        onOpenMarkdown={openMarkdownFile}
         onExport={exportDoc}
         busy={busy}
         exporting={exporting}
@@ -651,11 +725,12 @@ export default function App() {
           onDiscard={confirmDiscardAndContinue}
           onSave={confirmSaveAndContinue}
           saving={saveFeedback?.status === 'saving'}
+          closeRequested={confirmAction.kind === 'close'}
         />
       )}
       {preferences.equation_studio_enabled && eqOpen && <EquationHelper onInsert={insertEq} onClose={() => setEqOpen(false)} />}
       {preferences.equation_studio_enabled && !eqOpen && <button className="eq-fab" onClick={() => setEqOpen(true)} title="Open Equation Studio">∑ fx</button>}
-      {settingsOpen && <SettingsDialog preferences={preferences} referenceStyles={referenceStyles} darkMode={darkMode} onToggleTheme={toggleTheme} onCancel={() => setSettingsOpen(false)} onSave={savePreferences} />}
+      {settingsOpen && <SettingsDialog preferences={preferences} referenceStyles={referenceStyles} darkMode={darkMode} onToggleTheme={toggleTheme} onUploadReferenceStyle={uploadReferenceStyle} onRenameReferenceStyle={renameReferenceStyle} onDeleteReferenceStyle={deleteReferenceStyle} onCancel={() => setSettingsOpen(false)} onSave={savePreferences} />}
       {/* <Footer /> */}
     </main>
   )

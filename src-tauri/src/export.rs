@@ -34,6 +34,7 @@ pub struct ExportOptions<'a> {
     pub markdown: &'a str,
     pub filename: &'a str,
     pub reference: &'a str,
+    pub custom_reference_doc: Option<&'a Path>,
     pub assets: &'a HashMap<String, (String, Vec<u8>)>,
     pub references: &'a Path,
     pub tools: &'a ToolPaths,
@@ -707,14 +708,17 @@ pub fn convert(options: ExportOptions<'_>) -> Result<(Vec<u8>, String), String> 
         format!("--resource-path={}", job.path().display()),
         "--highlight-style=tango".into(),
     ];
-    if !options.reference.is_empty() {
-        let reference = options
-            .references
-            .join(format!("{}.docx", options.reference));
-        if reference.is_file() {
-            args.push("--reference-doc".into());
-            args.push(reference.to_string_lossy().into_owned());
-        }
+    let reference = options
+        .custom_reference_doc
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            options
+                .references
+                .join(format!("{}.docx", options.reference))
+        });
+    if reference.is_file() {
+        args.push("--reference-doc".into());
+        args.push(reference.to_string_lossy().into_owned());
     }
     args.extend([
         "--from=html".into(),
@@ -925,6 +929,7 @@ digraph G { A -> B }
             markdown,
             filename: "desktop-test.md",
             reference: "Default",
+            custom_reference_doc: None,
             assets: &assets,
             references: &project_root.join("references"),
             tools: &tools,

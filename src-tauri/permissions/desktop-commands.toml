@@ -1,0 +1,24 @@
+[[permission]]
+identifier = "allow-get-startup-markdown-file"
+description = "Allows the frontend to read the Markdown file passed to the desktop app at launch."
+commands.allow = ["get_startup_markdown_file"]
+
+[[permission]]
+identifier = "allow-exit-application"
+description = "Allows the frontend to exit MarkDoc after the user confirms closing."
+commands.allow = ["exit_application"]
+
+[[permission]]
+identifier = "allow-read-dropped-image"
+description = "Allows the editor to read an image file the user drops onto the desktop app."
+commands.allow = ["read_dropped_image"]
+
+[[permission]]
+identifier = "allow-get-theme-preference"
+description = "Allows the frontend to read the saved desktop theme preference."
+commands.allow = ["get_theme_preference"]
+
+[[permission]]
+identifier = "allow-set-theme-preference"
+description = "Allows the frontend to save the desktop theme preference."
+commands.allow = ["set_theme_preference"]

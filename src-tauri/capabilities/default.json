@@ -10,6 +10,11 @@
     "core:default",
     "core:window:allow-close",
     "dialog:allow-save",
-    "allow-save-export-file"
+    "allow-save-export-file",
+    "allow-get-startup-markdown-file",
+    "allow-exit-application",
+    "allow-read-dropped-image",
+    "allow-get-theme-preference",
+    "allow-set-theme-preference"
   ]
 }

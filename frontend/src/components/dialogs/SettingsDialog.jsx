@@ -1,12 +1,19 @@
-import { useEffect, useMemo, useState } from 'react'
-import { MdClose, MdDarkMode, MdKeyboardArrowDown, MdKeyboardArrowUp, MdLightMode } from 'react-icons/md'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { MdClose, MdDarkMode, MdDeleteOutline, MdKeyboardArrowDown, MdKeyboardArrowUp, MdLightMode, MdUploadFile } from 'react-icons/md'
 import { DEFAULT_PREFERENCES } from '../../hooks/usePreferences.js'
 
-export default function SettingsDialog({ preferences, referenceStyles, darkMode, onToggleTheme, onCancel, onSave }) {
+export default function SettingsDialog({ preferences, referenceStyles, darkMode, onToggleTheme, onUploadReferenceStyle, onRenameReferenceStyle, onDeleteReferenceStyle, onCancel, onSave }) {
   const [draft, setDraft] = useState(() => ({ ...DEFAULT_PREFERENCES, ...preferences }))
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [uploadName, setUploadName] = useState('')
+  const [uploadFile, setUploadFile] = useState(null)
+  const [templateNames, setTemplateNames] = useState({})
+  const [templateBusy, setTemplateBusy] = useState('')
+  const [deleteTemplateId, setDeleteTemplateId] = useState(null)
+  const templateFileRef = useRef(null)
   const styles = useMemo(() => referenceStyles.map(style => ({ id: style.id, name: style.name })), [referenceStyles])
+  const customStyles = useMemo(() => referenceStyles.filter(style => style.custom), [referenceStyles])
   const selectedStyles = draft.quick_reference_styles.filter(id => styles.some(style => style.id === id))
 
   useEffect(() => {
@@ -37,6 +44,52 @@ export default function SettingsDialog({ preferences, referenceStyles, darkMode,
       ;[current[index], current[destination]] = [current[destination], current[index]]
       return { ...previous, quick_reference_styles: current }
     })
+  }
+
+  async function uploadTemplate() {
+    if (!uploadFile || templateBusy) return
+    setTemplateBusy('upload')
+    setError('')
+    try {
+      const uploaded = await onUploadReferenceStyle(uploadFile, uploadName || uploadFile.name.replace(/\.docx$/i, ''))
+      setDraft(previous => ({
+        ...previous,
+        quick_reference_styles: previous.quick_reference_styles.length < 6
+          ? [...previous.quick_reference_styles.filter(id => id !== uploaded.id), uploaded.id]
+          : previous.quick_reference_styles,
+      }))
+      setUploadName('')
+      setUploadFile(null)
+      if (templateFileRef.current) templateFileRef.current.value = ''
+    } catch (uploadError) {
+      setError(uploadError.message || 'Could not upload the template.')
+    } finally { setTemplateBusy('') }
+  }
+
+  async function renameTemplate(style) {
+    const name = (templateNames[style.id] ?? style.name).trim()
+    if (!name || name === style.name || templateBusy) return
+    setTemplateBusy(style.id)
+    setError('')
+    try {
+      await onRenameReferenceStyle(style.id, name)
+      setTemplateNames(previous => ({ ...previous, [style.id]: name }))
+    } catch (renameError) {
+      setError(renameError.message || 'Could not rename the template.')
+    } finally { setTemplateBusy('') }
+  }
+
+  async function deleteTemplate(styleId) {
+    if (templateBusy) return
+    setTemplateBusy(styleId)
+    setError('')
+    try {
+      await onDeleteReferenceStyle(styleId)
+      setDraft(previous => ({ ...previous, quick_reference_styles: previous.quick_reference_styles.filter(id => id !== styleId) }))
+      setDeleteTemplateId(null)
+    } catch (deleteError) {
+      setError(deleteError.message || 'Could not delete the template.')
+    } finally { setTemplateBusy('') }
   }
 
   async function submit(event) {
@@ -71,6 +124,24 @@ export default function SettingsDialog({ preferences, referenceStyles, darkMode,
               </span>}
             </div>
           })}</div>
+        </section>
+
+        <section className="settings-section settings-template-section">
+          <h3>Custom Word templates</h3>
+          <p>Install DOCX templates locally. They remain available for export and can be added to the quick style chips above.</p>
+          <div className="settings-template-upload">
+            <label className="settings-field">Template name<input value={uploadName} maxLength={60} onChange={event => setUploadName(event.target.value)} placeholder={uploadFile?.name.replace(/\.docx$/i, '') || 'My template'} /></label>
+            <label className="settings-template-file"><span>{uploadFile?.name || 'Choose a .docx file (20 MB max)'}</span><input ref={templateFileRef} type="file" aria-label="Choose a DOCX template" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onChange={event => setUploadFile(event.target.files?.[0] || null)} /></label>
+            <button type="button" className="settings-template-upload-button" onClick={uploadTemplate} disabled={!uploadFile || Boolean(templateBusy)}><MdUploadFile aria-hidden="true" />{templateBusy === 'upload' ? 'Installing…' : 'Install template'}</button>
+          </div>
+          <div className="settings-template-list">
+            {customStyles.length ? customStyles.map(style => <div className="settings-template-row" key={style.id}>
+              <div className="settings-template-edit"><input aria-label={`Name for ${style.name}`} value={templateNames[style.id] ?? style.name} maxLength={60} onChange={event => setTemplateNames(previous => ({ ...previous, [style.id]: event.target.value }))} /><button type="button" onClick={() => renameTemplate(style)} disabled={Boolean(templateBusy) || (templateNames[style.id] ?? style.name) === style.name}>Rename</button></div>
+              {deleteTemplateId === style.id
+                ? <div className="settings-template-confirm"><span>Delete “{style.name}”?</span><button type="button" className="danger" onClick={() => deleteTemplate(style.id)} disabled={Boolean(templateBusy)}>{templateBusy === style.id ? 'Deleting…' : 'Delete'}</button><button type="button" onClick={() => setDeleteTemplateId(null)} disabled={Boolean(templateBusy)}>Cancel</button></div>
+                : <button type="button" className="settings-template-delete" onClick={() => setDeleteTemplateId(style.id)} aria-label={`Delete ${style.name}`}><MdDeleteOutline aria-hidden="true" /> Delete</button>}
+            </div>) : <div className="settings-template-empty">No custom templates installed yet.</div>}
+          </div>
         </section>
 
         <section className="settings-section">

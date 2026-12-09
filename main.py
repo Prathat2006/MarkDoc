@@ -5,6 +5,7 @@ import binascii
 import re
 import hashlib
 import hmac
+import io
 import json
 import os
 import secrets
@@ -14,6 +15,8 @@ import subprocess
 import tempfile
 import time
 import uuid
+import zipfile
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -30,6 +33,7 @@ UPLOAD_FOLDER = BASE_DIR / ".tmp" / "uploads"
 OUTPUT_FOLDER = BASE_DIR / ".tmp" / "outputs"
 REFERENCE_DOC = BASE_DIR / "reference.docx"
 REFERENCE_FOLDER = BASE_DIR / "references"
+CUSTOM_REFERENCE_FOLDER = BASE_DIR / ".markdoc-data" / "custom-reference-styles"
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
 UPLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
@@ -40,7 +44,7 @@ SESSION_TTL = 60 * 60 * 24 * 14
 SESSION_MAX_TTL = 60 * 60 * 24 * 90
 COOKIE_SECURE = os.getenv("MDTODOCX_COOKIE_SECURE", "0") == "1"
 REFERENCE_FOLDER.mkdir(parents=True, exist_ok=True)
-app = FastAPI(title="Markdown to DOCX", version="1.0.9")
+app = FastAPI(title="Markdown to DOCX", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -108,6 +112,16 @@ class FolderAssignment(BaseModel):
 
 class SettingsRequest(BaseModel):
     settings: dict
+
+
+class CustomReferenceStyleUpload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    filename: str = Field(..., max_length=255)
+    data: str = Field(..., min_length=1, max_length=28_000_000)
+
+
+class CustomReferenceStyleRename(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
 
 
 class LoginCredentials(BaseModel):
@@ -212,6 +226,14 @@ def init_db() -> None:
         connection.execute("CREATE INDEX IF NOT EXISTS idx_note_assets_user_note ON note_assets(user_id, note_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_note_assets_user_draft ON note_assets(user_id, draft_id)")
         connection.execute("DELETE FROM note_assets WHERE note_id IS NULL AND created_at < datetime('now', '-7 days')")
+        connection.execute("""CREATE TABLE IF NOT EXISTS custom_reference_styles (
+            style_id TEXT NOT NULL,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL COLLATE NOCASE,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, style_id),
+            UNIQUE (user_id, name)
+        )""")
         connection.execute("""CREATE TABLE IF NOT EXISTS user_preferences (
             user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
             settings_json TEXT NOT NULL DEFAULT '{}',
@@ -390,7 +412,7 @@ def markdown_to_html_document(markdown: str) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def available_reference_styles() -> list[str]:
+def available_reference_styles(user_id: int | None = None) -> list[str]:
     """
     Reference style ids come directly from the file names of *.docx files in
     the references folder (e.g. Default, round, Quad). Adding files later -- or
@@ -399,6 +421,12 @@ def available_reference_styles() -> list[str]:
     ids = sorted({path.stem for path in REFERENCE_FOLDER.glob("*.docx")})
     if not ids and REFERENCE_DOC.exists():
         ids = ["Default"]
+    if user_id is not None:
+        with get_db() as connection:
+            ids.extend(row[0] for row in connection.execute(
+                "SELECT style_id FROM custom_reference_styles WHERE user_id = ? ORDER BY name COLLATE NOCASE",
+                (user_id,),
+            ))
     return ids
 
 
@@ -415,9 +443,9 @@ DEFAULT_USER_SETTINGS = {
 }
 
 
-def normalize_user_settings(value: dict) -> dict:
+def normalize_user_settings(value: dict, user_id: int | None = None) -> dict:
     settings = {**DEFAULT_USER_SETTINGS, **value}
-    installed = available_reference_styles()
+    installed = available_reference_styles(user_id)
     requested_styles = settings.get("quick_reference_styles")
     if not isinstance(requested_styles, list):
         requested_styles = DEFAULT_USER_SETTINGS["quick_reference_styles"]
@@ -444,8 +472,20 @@ def normalize_user_settings(value: dict) -> dict:
     return settings
 
 
-def resolve_reference_doc(style: str) -> Path | None:
+def resolve_reference_doc(style: str, user_id: int | None = None) -> Path | None:
     """Map a style id to its .docx file, falling back to the legacy reference.docx."""
+    custom_match = re.fullmatch(r"custom-([a-f0-9]{32})", style)
+    if custom_match and user_id is not None:
+        with get_db() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM custom_reference_styles WHERE user_id = ? AND style_id = ?",
+                (user_id, style),
+            ).fetchone()
+        if row:
+            candidate = CUSTOM_REFERENCE_FOLDER / str(user_id) / f"{custom_match.group(1)}.docx"
+            if candidate.is_file():
+                return candidate
+        return None
     name = Path(style.strip()).name
     if not name.lower().endswith(".docx"):
         name += ".docx"
@@ -453,6 +493,35 @@ def resolve_reference_doc(style: str) -> Path | None:
     if candidate.is_file():
         return candidate
     return REFERENCE_DOC if REFERENCE_DOC.exists() else None
+
+
+def _validate_docx_template(data: bytes) -> None:
+    if not data or len(data) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="DOCX templates must be 20 MB or smaller")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as package:
+            entries = package.infolist()
+            names = {entry.filename for entry in entries}
+            if len(entries) > 4096 or sum(entry.file_size for entry in entries) > 100 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="This DOCX template expands beyond the allowed size")
+            required = {"[Content_Types].xml", "word/document.xml", "word/styles.xml"}
+            if not required.issubset(names) or package.testzip() is not None:
+                raise HTTPException(status_code=415, detail="Choose a valid Word DOCX template")
+            content_types = package.read("[Content_Types].xml")
+            document = package.read("word/document.xml")
+            styles = package.read("word/styles.xml")
+            content_root = ET.fromstring(content_types)
+            document_root = ET.fromstring(document)
+            styles_root = ET.fromstring(styles)
+            has_main_document = any(
+                node.attrib.get("PartName") == "/word/document.xml"
+                and node.attrib.get("ContentType") == "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+                for node in content_root
+            )
+            if not has_main_document or not document_root.tag.endswith("document") or not styles_root.tag.endswith("styles"):
+                raise HTTPException(status_code=415, detail="This file is not a valid Word document template")
+    except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, ET.ParseError) as exc:
+        raise HTTPException(status_code=415, detail="Choose a valid Word DOCX template") from exc
 
 
 def convert_md_file(
@@ -875,6 +944,7 @@ def delete_user(user_id: int, admin=Depends(admin_user)):
         result = connection.execute("DELETE FROM users WHERE id = ?", (user_id,))
         if result.rowcount == 0:
             raise HTTPException(status_code=404, detail="User not found")
+    shutil.rmtree(CUSTOM_REFERENCE_FOLDER / str(user_id), ignore_errors=True)
     return {"status": "deleted"}
 
 
@@ -1206,10 +1276,98 @@ def mark_note_open(note_id: int, user=Depends(current_user)):
 
 
 @app.get("/api/reference-styles")
-def list_reference_styles(_user=Depends(current_user)):
+def list_reference_styles(user=Depends(current_user)):
     """Available reference templates (docx file names in the references folder)."""
-    style_ids = available_reference_styles()
-    return {"styles": [{"id": style_id, "name": style_id} for style_id in style_ids]}
+    styles = [{"id": style_id, "name": style_id, "custom": False} for style_id in available_reference_styles()]
+    with get_db() as connection:
+        styles.extend(dict(row) | {"custom": True} for row in connection.execute(
+            "SELECT style_id AS id, name FROM custom_reference_styles WHERE user_id = ? ORDER BY name COLLATE NOCASE",
+            (user["id"],),
+        ))
+    return {"styles": styles}
+
+
+def _clean_reference_name(value: str) -> str:
+    name = re.sub(r"[\x00-\x1f\x7f]", "", value).strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="A template name is required")
+    return name[:60]
+
+
+@app.post("/api/reference-styles")
+def upload_reference_style(payload: CustomReferenceStyleUpload, user=Depends(current_user)):
+    if Path(payload.filename).suffix.lower() != ".docx":
+        raise HTTPException(status_code=415, detail="Upload a .docx reference template")
+    try:
+        data = base64.b64decode(payload.data, validate=True)
+    except (ValueError, binascii.Error):
+        raise HTTPException(status_code=400, detail="The template upload is invalid") from None
+    _validate_docx_template(data)
+    name = _clean_reference_name(payload.name)
+    if name.casefold() in {style.casefold() for style in available_reference_styles()}:
+        raise HTTPException(status_code=409, detail="A bundled template already uses that name")
+    style_token = secrets.token_hex(16)
+    style_id = f"custom-{style_token}"
+    user_folder = CUSTOM_REFERENCE_FOLDER / str(user["id"])
+    user_folder.mkdir(parents=True, exist_ok=True)
+    destination = user_folder / f"{style_token}.docx"
+    temporary = user_folder / f".{style_token}.upload"
+    try:
+        with get_db() as connection:
+            if connection.execute(
+                "SELECT 1 FROM custom_reference_styles WHERE user_id = ? AND name = ? COLLATE NOCASE",
+                (user["id"], name),
+            ).fetchone():
+                raise HTTPException(status_code=409, detail="A template with that name already exists")
+            temporary.write_bytes(data)
+            temporary.replace(destination)
+            connection.execute(
+                "INSERT INTO custom_reference_styles (style_id, user_id, name) VALUES (?, ?, ?)",
+                (style_id, user["id"], name),
+            )
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        destination.unlink(missing_ok=True)
+        raise
+    return {"id": style_id, "name": name, "custom": True}
+
+
+@app.put("/api/reference-styles/{style_id}")
+def rename_reference_style(style_id: str, payload: CustomReferenceStyleRename, user=Depends(current_user)):
+    if not re.fullmatch(r"custom-[a-f0-9]{32}", style_id):
+        raise HTTPException(status_code=404, detail="Custom template not found")
+    name = _clean_reference_name(payload.name)
+    if name.casefold() in {style.casefold() for style in available_reference_styles()}:
+        raise HTTPException(status_code=409, detail="A bundled template already uses that name")
+    with get_db() as connection:
+        if connection.execute(
+            "SELECT 1 FROM custom_reference_styles WHERE user_id = ? AND name = ? COLLATE NOCASE AND style_id <> ?",
+            (user["id"], name, style_id),
+        ).fetchone():
+            raise HTTPException(status_code=409, detail="A template with that name already exists")
+        result = connection.execute(
+            "UPDATE custom_reference_styles SET name = ? WHERE user_id = ? AND style_id = ?",
+            (name, user["id"], style_id),
+        )
+        if not result.rowcount:
+            raise HTTPException(status_code=404, detail="Custom template not found")
+    return {"id": style_id, "name": name, "custom": True}
+
+
+@app.delete("/api/reference-styles/{style_id}")
+def delete_reference_style(style_id: str, user=Depends(current_user)):
+    match = re.fullmatch(r"custom-([a-f0-9]{32})", style_id)
+    if not match:
+        raise HTTPException(status_code=404, detail="Custom template not found")
+    with get_db() as connection:
+        result = connection.execute(
+            "DELETE FROM custom_reference_styles WHERE user_id = ? AND style_id = ?",
+            (user["id"], style_id),
+        )
+        if not result.rowcount:
+            raise HTTPException(status_code=404, detail="Custom template not found")
+    (CUSTOM_REFERENCE_FOLDER / str(user["id"]) / f"{match.group(1)}.docx").unlink(missing_ok=True)
+    return {"status": "deleted"}
 
 
 @app.get("/api/settings")
@@ -1222,12 +1380,12 @@ def get_user_settings(user=Depends(current_user)):
         stored = {}
     if not isinstance(stored, dict):
         stored = {}
-    return {"settings": normalize_user_settings(stored)}
+    return {"settings": normalize_user_settings(stored, user["id"])}
 
 
 @app.put("/api/settings")
 def update_user_settings(payload: SettingsRequest, user=Depends(current_user)):
-    settings = normalize_user_settings(payload.settings)
+    settings = normalize_user_settings(payload.settings, user["id"])
     with get_db() as connection:
         connection.execute("""INSERT INTO user_preferences (user_id, settings_json, updated_at)
             VALUES (?, ?, CURRENT_TIMESTAMP)
@@ -1241,12 +1399,15 @@ def export_document(payload: ExportRequest, user=Depends(current_user)):
     filename = Path(payload.filename).name
     if not filename.lower().endswith(".md"):
         filename += ".md"
-    style_ids = available_reference_styles()
+    style_ids = available_reference_styles(user["id"])
     if payload.reference not in style_ids:
         raise HTTPException(
             status_code=400,
             detail="Unknown reference style. Available: " + ", ".join(style_ids),
         )
+    reference_doc = resolve_reference_doc(payload.reference, user["id"])
+    if payload.reference.startswith("custom-") and reference_doc is None:
+        raise HTTPException(status_code=404, detail="Custom reference template file is missing")
     references = _asset_references(payload.markdown)
     assets: dict[str, tuple[str, bytes]] = {}
     if references:
@@ -1274,7 +1435,7 @@ def export_document(payload: ExportRequest, user=Depends(current_user)):
         output_path = convert_md_file(
             payload.markdown.encode("utf-8"),
             filename,
-            resolve_reference_doc(payload.reference),
+            reference_doc,
             assets,
         )
     except ValueError as exc:
