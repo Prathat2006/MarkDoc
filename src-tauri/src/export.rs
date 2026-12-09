@@ -1,5 +1,6 @@
 use regex::Regex;
 use std::{
+    collections::HashMap,
     env,
     fs::{self, File},
     io::Write,
@@ -33,6 +34,7 @@ pub struct ExportOptions<'a> {
     pub markdown: &'a str,
     pub filename: &'a str,
     pub reference: &'a str,
+    pub assets: &'a HashMap<String, (String, Vec<u8>)>,
     pub references: &'a Path,
     pub tools: &'a ToolPaths,
     pub puppeteer_config: &'a Path,
@@ -682,7 +684,8 @@ pub fn convert(options: ExportOptions<'_>) -> Result<(Vec<u8>, String), String> 
         .prefix("mdtodocx-export-")
         .tempdir()
         .map_err(|error| error.to_string())?;
-    let markdown = preprocess(options.markdown)?;
+    let markdown = rewrite_asset_references(options.markdown, options.assets, job.path())?;
+    let markdown = preprocess(&markdown)?;
     let markdown = render_mermaid(
         &markdown,
         options.tools,
@@ -731,6 +734,36 @@ pub fn convert(options: ExportOptions<'_>) -> Result<(Vec<u8>, String), String> 
         .unwrap_or("document")
         .to_owned();
     Ok((bytes, filename))
+}
+
+fn rewrite_asset_references(
+    markdown: &str,
+    assets: &HashMap<String, (String, Vec<u8>)>,
+    job: &Path,
+) -> Result<String, String> {
+    let mut protected_code = Vec::new();
+    let code_pattern = Regex::new(r"```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`+[^`\n]*?`+")
+        .map_err(|error| error.to_string())?;
+    let protected = code_pattern.replace_all(markdown, |capture: &regex::Captures<'_>| {
+        protected_code.push(capture[0].to_owned());
+        format!("\0EXPORTCODE{}\0", protected_code.len() - 1)
+    });
+    let mut source = protected.into_owned();
+    for (asset_id, (mime_type, data)) in assets {
+        let extension = match mime_type.as_str() {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            _ => return Err("An image in this document has an unsupported type.".into()),
+        };
+        let filename = format!("markdoc-image-{asset_id}.{extension}");
+        fs::write(job.join(&filename), data).map_err(|error| error.to_string())?;
+        source = source.replace(&format!("markdoc-asset://{asset_id}"), &filename);
+    }
+    for (index, block) in protected_code.iter().enumerate() {
+        source = source.replace(&format!("\0EXPORTCODE{index}\0"), block);
+    }
+    Ok(source)
 }
 
 #[cfg(test)]
@@ -887,10 +920,12 @@ digraph G { A -> B }
 \end{tikzpicture}
 ```
 "#;
+        let assets = std::collections::HashMap::new();
         let (docx, filename) = convert(ExportOptions {
             markdown,
             filename: "desktop-test.md",
             reference: "Default",
+            assets: &assets,
             references: &project_root.join("references"),
             tools: &tools,
             puppeteer_config: &project_root.join("puppeteer-config.json"),

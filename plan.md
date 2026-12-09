@@ -94,7 +94,7 @@ Keep the existing `Cmd/Ctrl+Enter` export and `Esc` maximize behavior unless a c
 - Users can create, rename, nest, reparent, move notes by drag-and-drop or the note menu, star, search, and open notes and folders; sidebar collapse persists and layout remains usable at narrow widths.
 - Existing notes survive schema migration. Confirmed folder deletion removes its nested folder tree and all contained notes in both local persistence implementations; folder moves prevent cycles.
 
-## Level 3 — Preferences, naming, and session stability 🚧 In progress
+## Level 3 — Preferences, naming, and session stability ✅ Complete
 
 ### 3.1 Settings and persisted preferences
 
@@ -105,6 +105,8 @@ Add a settings surface reachable from the main workspace. Persist user preferenc
 - **Line numbers:** allow users to show/hide editor line numbers. Line numbers must stay aligned with wrapped and scrolled editor content and must not be included in copied or exported Markdown.
 - **New-note naming:** configurable template with a base name (default `Notes`), numbering enabled/disabled, and a joiner (`-` by default; support `_` and other short literal joiners). With numbering enabled, generate the next available name (`Notes-1`, `Notes-2`); disabled uses the base name every time. Also allow a fixed untitled-style name. Prevent collisions by choosing the next available number when numbering is enabled.
 - **Autosave:** provide an explicit enable/disable setting and a configurable interval (for example, every 10 seconds). Default to disabled. Autosave may begin for a note only after the user has manually saved that note at least once, giving it a persisted note identity. When enabled, save only if the note has changed since its last successful save; when disabled, perform no automatic saves. If a save is already running, coalesce interval ticks and preserve newer edits for one follow-up save. Show the same save status feedback as manual saving.
+- **Workspace layout:** default to an automatic layout that uses one pane on smaller viewports and two panes on desktop. Let users explicitly choose one or two panes. In one-pane mode, switch the main area between editing and preview; cap its width at 8.27 inches. `Ctrl/Cmd+Q` opens the preview in a focused one-pane view from either layout.
+- **Heading outline:** build a nested, bookmark-style outline from Markdown headings. Open it as a third workspace panel, and let each outline item navigate to its heading in the editor and preview.
 - Store preferences in the app's local settings database for the current installation/account. Validate values and use migrations/defaults so older databases open safely.
 
 ### 3.2 Session/logout reliability
@@ -119,7 +121,51 @@ Add a settings surface reachable from the main workspace. Persist user preferenc
 - Preferences persist through reload/restart locally, default correctly for existing users, and are validated against available style files.
 - With autosave disabled, no background save occurs. When enabled, an unsaved new note remains untouched until its first manual save; an established note with edits is saved at the selected interval, and repeated ticks never create overlapping writes or lose newer edits.
 - Reference chips never exceed six; all styles remain reachable for export. Equation Studio and line-number options behave consistently.
+- Automatic and explicit workspace layouts behave at desktop and narrow viewport sizes; the focused preview shortcut works from both layouts. The nested outline follows heading hierarchy and places the selected heading at the top of the editor.
 - Session expiry and network interruption are distinguishable, explicit logout still works, and regression coverage exercises both web and Tauri session flows.
+
+## Level 3.5 — Paste images into notes ✅ Implemented (3.5.1–3.5.3; 3.5.4 deferred)
+
+Add direct clipboard-image pasting to the existing Markdown editor. Pasted pictures become durable assets owned by the current note and render in the preview and DOCX export. Image alignment and template integration are deferred to Level 4. Keep the editor as Markdown source; do not replace it with a rich-text editor.
+
+### 3.5.1 Clipboard paste and HTML insertion
+
+- Handle clipboard image items in the editor's paste event. Accept common raster formats supplied by the browser/OS clipboard (PNG, JPEG, and WebP). Preserve normal text paste, and do not intercept a paste that contains no supported image.
+- When an image is pasted, capture the current selection/caret, store the image through the local asset API, then insert an HTML `<img>` reference at that exact position. Restore the caret after the inserted reference. If storage fails, show an actionable error and do not leave a broken image reference in the note.
+- By default, direct paste inserts an HTML image with percentage sizing, for example `<img src="markdoc-asset://<asset-id>" alt="Pasted image" style="width: 100%; max-width: 100%; height: auto;">`. The width fits the preview content area and automatic height preserves the source aspect ratio. Users may edit the alt text or sizing. Avoid embedding base64 image data in Markdown; source stays small and an image is stored once even if referenced more than once.
+- Support both Markdown image syntax and raw HTML `<img>` syntax when they refer to a MarkDoc asset. For example, `![Alt text](markdoc-asset://<asset-id>)` and `<img src="markdoc-asset://<asset-id>" alt="Alt text">` must resolve to the same stored image. Pasting uses HTML with percentage sizing as the normal form; existing Markdown and manually written HTML image references remain supported.
+- Preserve all unrelated editor behavior: text paste, selection replacement, undo/redo as far as the browser textarea allows, autosave/manual save, find/replace, preview synchronization, and keyboard shortcuts.
+- Support pasting more than one clipboard image when the clipboard exposes multiple image items; insert their references in clipboard order. Apply a documented image-size/count limit and report when a paste exceeds it.
+
+### 3.5.2 Durable local asset storage
+
+- Store original image bytes as SQLite BLOBs in a dedicated assets table in the same local database as notes. Include an opaque asset ID, owning user where applicable, note ID once attached, MIME type, byte size, optional original filename, and creation time. Keep the image bytes out of the Markdown text and out of `localStorage` drafts.
+- For a newly created note that has not yet been saved, persist pasted images against a stable local draft ID. On first note save, atomically create/update the note, validate every referenced asset belongs to that user and draft/note, and attach those assets to the new note. For existing notes, validate asset ownership on every save. A failed save must not lose the image bytes or commit Markdown with missing assets.
+- Make image metadata and bytes durable through application restart and upgrades. There is no separate database backup/restore workflow in the app today; any future backup/restore feature must include this table. Delete assets that are no longer referenced when a note is saved, and cascade-delete all of a note's assets when the note is deleted; clean abandoned draft assets using a bounded age-based cleanup.
+- Apply upload limits and validate MIME type against file signatures rather than trusting clipboard names. Use opaque IDs rather than filesystem paths or user-controlled names. Keep every asset endpoint local and subject to the same note/user authorization as the note itself.
+- Implement the same schema, migration, route behavior, and ownership checks in FastAPI (`main.py`) and Tauri (`src-tauri/src/main.rs`). Desktop assets stay in the Tauri database and are never shared with the Python/Docker database.
+
+### 3.5.3 Preview and image resolution
+
+- Add a local image-resolution route in both runtimes. The frontend rewrites/resolves `markdoc-asset://<asset-id>` to that route for preview, with the correct MIME type and authorization; it must never interpret the asset ID as an arbitrary local path.
+- Resolve image references in both Markdown image nodes and raw HTML `<img src>` nodes. Preserve alt text and percentage width/height styling in preview. For DOCX export, copy authorized image bytes into the existing temporary export job directory and rewrite only the export copy of each asset URI to a safe local filename so Pandoc embeds the image. Missing or unauthorized assets show a clear broken-image/error state in preview and must fail export clearly rather than silently disappearing.
+- Keep text Markdown and raw HTML image markup intact in the stored note. Resolution is a rendering/export step, not a destructive rewrite of the note source. Continue preserving raw HTML tables and all existing Markdown preprocessing invariants.
+
+### 3.5.4 DOCX image alignment and template integration — Deferred to Level 4
+
+- Support left, center, and right image paragraph alignment in the preview and DOCX. Keep ordinary pasted images left-aligned by default. Represent alignment in a Pandoc-compatible form and use stable app-owned paragraph style names (for example, `MarkDoc Image Center` and `MarkDoc Image Right`) so the resulting Word paragraph retains alignment.
+- Include the required alignment styles in bundled reference DOCX files. When a user adds a custom DOCX template under Level 4, permanently add or correct the reserved app-owned alignment styles in that stored user template once during import/installation. Preserve unrelated styles and layout, make the update idempotent, and do not require users to edit the template themselves. This is a one-time DOCX package rewrite, not per-export work.
+- After installation, the augmented user template itself is the persisted reference DOCX used for future exports. Pandoc receives this one file, containing the user's styles/layout and MarkDoc's image-alignment styles; do not generate or merge a temporary reference template for each export.
+
+### Level 3.5 completion criteria
+
+- Pasting supported clipboard images into a saved or unsaved note inserts HTML asset references at the selection, stores original image bytes durably in SQLite, renders them after reload, and includes them in DOCX exports. Ordinary text paste remains unchanged.
+- Markdown image syntax and raw HTML `<img>` references to the same asset both render without duplicating stored bytes. Missing or unauthorized images show a clear preview error and fail export clearly. Export embeds images without adding alignment behavior; alignment remains deferred to Level 4.
+- Assets cannot be fetched across users or notes without authorization; note deletion and abandoned-draft cleanup remove their unreferenced image data. Existing databases migrate safely in both runtimes.
+
+### Level 4 carry-forward — Image alignment
+
+Implement the deferred 3.5.4 work alongside custom reference-template support: support left/center/right image alignment and augment bundled and user templates with persistent MarkDoc alignment styles. Verify actual DOCX output and visual alignment in Python/web and Tauri separately.
 
 ## Level 4 — Custom reference templates
 

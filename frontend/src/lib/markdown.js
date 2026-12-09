@@ -30,6 +30,21 @@ export function renderMath(source) {
   return { source: sourceWithCodeRestored, mathBlocks }
 }
 
+export function resolveLocalAssetReferences(source, noteId, draftId) {
+  const scope = noteId != null
+    ? `note_id=${encodeURIComponent(noteId)}`
+    : draftId ? `draft_id=${encodeURIComponent(draftId)}` : null
+  if (!scope) return source
+  const code = []
+  const protectedSource = String(source).replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`+[^`\n]*?`+/g, block => {
+    code.push(block)
+    return `\u0000ASSETCODE${code.length - 1}\u0000`
+  })
+  return protectedSource
+    .replace(/markdoc-asset:\/\/([A-Za-z0-9_-]{16,80})/g, `/api/assets/$1?${scope}`)
+    .replace(/\u0000ASSETCODE(\d+)\u0000/g, (_, index) => code[Number(index)])
+}
+
 // CommonMark renders any line indented 4+ spaces as an indented code block,
 // which ambushes nested lists and mid-sentence alignment. All three layers
 // (Pandoc export via -indented_code_blocks, this preview, and the editor

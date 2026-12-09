@@ -31,6 +31,8 @@ export default function Workspace({
   onToggleOutline,
   onSelectHeading,
   scrollToOffsetRef,
+  onPasteImages,
+  onPasteError,
 }) {
   return (
     <div className={`workspace${onePane ? ' is-one-pane' : ''}${previewOnly ? ' is-preview-only' : ''}${outlineOpen ? ' has-outline' : ''}`}>
@@ -50,6 +52,8 @@ export default function Workspace({
           outlineOpen={outlineOpen}
           onToggleOutline={onToggleOutline}
           scrollToOffsetRef={scrollToOffsetRef}
+          onPasteImages={onPasteImages}
+          onPasteError={onPasteError}
         />}
 
       {!onePane && <div className="divider" />}

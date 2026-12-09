@@ -1,3 +1,4 @@
+import { useLayoutEffect } from 'react'
 import { MdEditNote, MdFullscreenExit, MdOutlineBookmark } from 'react-icons/md'
 
 export default function PreviewPanel({
@@ -18,6 +19,20 @@ export default function PreviewPanel({
   outlineOpen,
   onToggleOutline,
 }) {
+  useLayoutEffect(() => {
+    const article = previewRef.current
+    if (!article) return undefined
+    const markMissingAsset = event => {
+      const image = event.target
+      if (image instanceof HTMLImageElement && image.src.includes('/api/assets/')) {
+        image.classList.add('asset-image-error')
+        image.alt = image.alt ? `Image unavailable: ${image.alt}` : 'Image unavailable in this note'
+      }
+    }
+    article.addEventListener('error', markMissingAsset, true)
+    return () => article.removeEventListener('error', markMissingAsset, true)
+  }, [previewRef, preview])
+
   return (
     <div className="panel preview-panel">
       <div className="panel-head">

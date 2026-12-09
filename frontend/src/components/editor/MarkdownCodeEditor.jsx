@@ -5,7 +5,9 @@ import { escapeHtml } from '../../lib/html.js'
 /**
  * VS Code-style syntax-highlighted Markdown Editor
  */
-export default function MarkdownCodeEditor({ value, onChange, onScrollSync, editorRef, findRange, lineNumbers = false, scrollToOffsetRef }) {
+const PASTABLE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp'])
+
+export default function MarkdownCodeEditor({ value, onChange, onScrollSync, editorRef, findRange, lineNumbers = false, scrollToOffsetRef, onPasteImages, onPasteError }) {
   const backdropRef = useRef(null)
   const [scrollTop, setScrollTop] = useState(0)
   const numberedLines = useMemo(() => (value || '').split('\n'), [value])
@@ -137,6 +139,39 @@ export default function MarkdownCodeEditor({ value, onChange, onScrollSync, edit
     ta.dispatchEvent(new Event('input', { bubbles: true }))
   }
 
+  const handlePaste = event => {
+    const clipboard = event.clipboardData
+    if (!onPasteImages || !clipboard?.items) return
+    const imageFiles = Array.from(clipboard.items)
+      .filter(item => item.kind === 'file' && PASTABLE_IMAGE_TYPES.has(item.type.toLowerCase()))
+      .map(item => item.getAsFile())
+      .filter(Boolean)
+    if (!imageFiles.length) return
+
+    event.preventDefault()
+    const textarea = event.currentTarget
+    const sourceSnapshot = textarea.value
+    const selectionStart = textarea.selectionStart
+    const selectionEnd = textarea.selectionEnd
+    const clipboardText = clipboard.getData('text/plain')
+
+    Promise.resolve(onPasteImages(imageFiles)).then(references => {
+      if (!textarea.isConnected || textarea.value !== sourceSnapshot) {
+        onPasteError?.('The note changed while the image was being stored. Paste the image again at the new cursor position.')
+        return
+      }
+      const pastedImages = references.map((assetId, index) => {
+        const alt = references.length > 1 ? `Pasted image ${index + 1}` : 'Pasted image'
+        return `<img class="markdoc-pasted-image" src="markdoc-asset://${assetId}" alt="${alt}" style="width: 100%; max-width: 100%; height: auto;" />`
+      }).join('\n')
+      const insertion = clipboardText
+        ? `${clipboardText}${clipboardText.endsWith('\n') ? '' : '\n'}${pastedImages}`
+        : pastedImages
+      textarea.setRangeText(insertion, selectionStart, selectionEnd, 'end')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    }).catch(error => onPasteError?.(error?.message || 'Could not paste the clipboard image.'))
+  }
+
   return (
     <div className={`syntax-editor-container ${lineNumbers ? 'has-line-numbers' : ''}`}>
       {lineNumbers && <div className="syntax-line-numbers" aria-hidden="true"><pre style={{ transform: `translateY(-${scrollTop}px)` }}>{numberedLines.map((_, index) => <span className="syntax-line-number" key={index}>{index + 1}</span>)}</pre></div>}
@@ -150,6 +185,7 @@ export default function MarkdownCodeEditor({ value, onChange, onScrollSync, edit
         ref={editorRef}
         value={value}
         onChange={onChange}
+        onPaste={handlePaste}
         onScroll={handleScroll}
         onKeyDown={handleTabKey}
         wrap={lineNumbers ? 'off' : 'soft'}

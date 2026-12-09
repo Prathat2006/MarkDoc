@@ -1,7 +1,7 @@
 import MarkdownCodeEditor from '../editor/MarkdownCodeEditor.jsx'
 import { MdOutlineBookmark, MdVisibility } from 'react-icons/md'
 
-export default function EditorPanel({ markdown, onChange, editorRef, findRange, onScrollSync, maximized, onToggleMaximized, lineNumbers, saved, saveFeedback, onePane, onShowPreview, outlineOpen, onToggleOutline, scrollToOffsetRef }) {
+export default function EditorPanel({ markdown, onChange, editorRef, findRange, onScrollSync, maximized, onToggleMaximized, lineNumbers, saved, saveFeedback, onePane, onShowPreview, outlineOpen, onToggleOutline, scrollToOffsetRef, onPasteImages, onPasteError }) {
   const status = saveFeedback?.status === 'saving'
     ? 'Saving…'
     : saveFeedback?.status === 'error'
@@ -30,6 +30,8 @@ export default function EditorPanel({ markdown, onChange, editorRef, findRange, 
         onScrollSync={onScrollSync}
         lineNumbers={lineNumbers}
         scrollToOffsetRef={scrollToOffsetRef}
+        onPasteImages={onPasteImages}
+        onPasteError={onPasteError}
       />
     </div>
   )

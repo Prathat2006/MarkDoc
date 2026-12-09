@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { MdAdd, MdAdminPanelSettings, MdDarkMode, MdExpandMore, MdKeyboardArrowRight, MdLightMode, MdLogout, MdOutlineDescription, MdOutlineFolderOpen, MdPersonOutline, MdSettings, MdTune } from 'react-icons/md'
+import { MdAdd, MdAdminPanelSettings, MdExpandMore, MdKeyboardArrowRight, MdLogout, MdOutlineDescription, MdOutlineFolderOpen, MdPersonOutline, MdSettings } from 'react-icons/md'
 import Brand from '../brand/Brand.jsx'
 
 function dateLabel(value) {
@@ -12,7 +12,7 @@ function dateLabel(value) {
 export default function NotesSidebar({
   notes, folders, activeNoteId, collapsed, onToggleCollapsed, onNew, onOpen, onDelete,
   onToggleStar, onMoveNote, onCreateFolder, onRenameFolder, onMoveFolder, onDeleteFolder,
-  user, darkMode, onToggleTheme, onOpenAdmin, onOpenSettings, onSignOut,
+  user, onOpenAdmin, onOpenSettings, onSignOut,
 }) {
   const [view, setView] = useState('all')
   const [query, setQuery] = useState('')
@@ -170,7 +170,7 @@ export default function NotesSidebar({
       </button>
       <span className="rail-spacer" />
       <button className="rail-button rail-account-button" onClick={() => openAccountSection('profile')} title="Profile" aria-label="Profile"><MdPersonOutline aria-hidden="true" /></button>
-      <button className="rail-button rail-account-button" onClick={() => openAccountSection('settings')} title="Settings" aria-label="Settings"><MdSettings aria-hidden="true" /></button>
+      <button className="rail-button rail-account-button" onClick={onOpenSettings} title="Settings" aria-label="Settings"><MdSettings aria-hidden="true" /></button>
     </nav>
     {!collapsed && <div className="sidebar">
       <div className="sidebar-heading"><strong>Notes <span>{notes.length}</span></strong>
@@ -201,8 +201,7 @@ export default function NotesSidebar({
         <div className="sidebar-account">
           <button className={`sidebar-account-row ${accountSection === 'profile' ? 'active' : ''}`} onClick={() => setAccountSection(accountSection === 'profile' ? null : 'profile')}><MdPersonOutline aria-hidden="true" /><span>Profile</span></button>
           {accountSection === 'profile' && <div className="sidebar-account-panel"><strong>{user.email || user.username}</strong>{user.is_admin && <button onClick={onOpenAdmin}><MdAdminPanelSettings aria-hidden="true" /> Admin</button>}<button onClick={onSignOut}><MdLogout aria-hidden="true" /> Log out</button></div>}
-          <button className={`sidebar-account-row ${accountSection === 'settings' ? 'active' : ''}`} onClick={() => setAccountSection(accountSection === 'settings' ? null : 'settings')}><MdSettings aria-hidden="true" /><span>Settings</span></button>
-          {accountSection === 'settings' && <div className="sidebar-account-panel"><button onClick={onOpenSettings}><MdTune aria-hidden="true" /> Preferences</button><button onClick={onToggleTheme}>{darkMode ? <MdLightMode aria-hidden="true" /> : <MdDarkMode aria-hidden="true" />}{darkMode ? 'Light theme' : 'Dark theme'}</button></div>}
+          <button className="sidebar-account-row" onClick={onOpenSettings}><MdSettings aria-hidden="true" /><span>Settings</span></button>
         </div>
     </div>}
     </aside>

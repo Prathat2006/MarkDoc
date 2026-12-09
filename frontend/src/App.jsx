@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { readDraft } from './lib/draft.js'
+import { createDraftId, readDraft } from './lib/draft.js'
 import { cleanupLatexBlocks } from './lib/latex.js'
 import { starter } from './lib/starter.js'
 import { useAuthSession } from './hooks/useAuthSession.js'
@@ -58,6 +58,7 @@ export default function App() {
   const [markdown, setMarkdown] = useState(() => initialDraft?.markdown ?? starter)
   const [filename, setFilename] = useState(() => initialDraft?.filename ?? 'my-document')
   const [noteId, setNoteId] = useState(() => initialDraft?.noteId ?? null)
+  const [draftId, setDraftId] = useState(() => initialDraft?.draftId || createDraftId())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(() => initialDraft?.saved ?? false)
@@ -90,6 +91,7 @@ export default function App() {
   const editorRef = useRef(null)
   const editorScrollToOffsetRef = useRef(null)
   const previewRef = useRef(null)
+  const draftIdRef = useRef(draftId)
   const markdownRef = useRef(markdown)
   const filenameRef = useRef(filename)
   const noteIdRef = useRef(noteId)
@@ -103,9 +105,10 @@ export default function App() {
   markdownRef.current = markdown
   filenameRef.current = filename
   noteIdRef.current = noteId
+  draftIdRef.current = draftId
 
   const { graphvizDiagrams, tikzDiagrams } = useDiagramPreviews(markdown)
-  const preview = usePreview(markdown, graphvizDiagrams, tikzDiagrams)
+  const preview = usePreview(markdown, graphvizDiagrams, tikzDiagrams, noteId, draftId)
   const find = useFindReplace({ markdown, markdownRef, updateMarkdown, editorRef })
   const { saveFeedback, exportFeedback, saveNote, exportDoc, noteEdit, activity } = useSaveExport({
     markdown,
@@ -114,6 +117,7 @@ export default function App() {
     markdownRef,
     filenameRef,
     noteIdRef,
+    draftIdRef,
     revisionRef,
     dirtyRef,
     documentKeyRef,
@@ -136,7 +140,7 @@ export default function App() {
     if (!preferences.equation_studio_enabled) setEqOpen(false)
   }, [preferences.equation_studio_enabled, setEqOpen])
 
-  useDraftPersistence({ markdown, filename, noteId, saved, reference, dirtyRef })
+  useDraftPersistence({ markdown, filename, noteId, draftId, saved, reference, dirtyRef })
   useMermaidPreview(preview, previewRef, setError)
   useUnsavedCloseGuard({ authChecked, dirtyRef, closeAllowedRef, setConfirmAction })
 
@@ -338,6 +342,9 @@ export default function App() {
   }
 
   function newDocument() {
+    const nextDraftId = createDraftId()
+    draftIdRef.current = nextDraftId
+    setDraftId(nextDraftId)
     resetDocumentState('', nextNoteName(preferences, notes), null, false)
     dirtyRef.current = false
     setError('')
@@ -349,6 +356,39 @@ export default function App() {
     fetch(`/api/notes/${item.id}/open`, { method: 'POST' }).catch(() => {})
     resetDocumentState(item.markdown, item.title.replace(/\.md$/i, ''), item.note_id || item.id, true)
     setError('')
+  }
+
+  async function uploadPastedImages(files) {
+    if (files.length > 5) throw new Error('Paste up to five images at a time.')
+    const scope = noteIdRef.current != null
+      ? { note_id: noteIdRef.current }
+      : { draft_id: draftIdRef.current }
+    for (const file of files) {
+      if (file.size > 8 * 1024 * 1024) throw new Error('Each pasted image must be 8 MB or smaller.')
+    }
+    const references = []
+    for (const file of files) {
+      const mimeType = file.type.toLowerCase()
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(mimeType)) continue
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      let binary = ''
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)))
+      }
+      const response = await fetch('/api/assets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: btoa(binary), mime_type: mimeType, filename: file.name || null, ...scope }),
+      })
+      const result = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(result.detail || 'Could not store the clipboard image.')
+      references.push(result.id)
+    }
+    const scopeChanged = scope.note_id != null
+      ? Number(noteIdRef.current) !== Number(scope.note_id)
+      : noteIdRef.current != null || draftIdRef.current !== scope.draft_id
+    if (scopeChanged) throw new Error('The note changed while the image was being stored. Paste the image again in the current note.')
+    return references
   }
 
   async function notesRequest(url, options, success) {
@@ -552,8 +592,6 @@ export default function App() {
           onMoveFolder={moveFolder}
           onDeleteFolder={deleteFolder}
           user={user}
-          darkMode={darkMode}
-          onToggleTheme={toggleTheme}
           onOpenAdmin={() => setAdminOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
           onSignOut={() => requestDocumentChange(signOut)}
@@ -574,6 +612,8 @@ export default function App() {
             findRange={find.findMatches[find.activeMatch] ?? null}
             onScrollSync={syncScroll}
             scrollToOffsetRef={editorScrollToOffsetRef}
+            onPasteImages={uploadPastedImages}
+            onPasteError={message => setError(message)}
             maximized={maximized}
             onToggleMaximized={() => setMaximized(value => !value)}
             lineNumbers={preferences.line_numbers_enabled}
@@ -615,7 +655,7 @@ export default function App() {
       )}
       {preferences.equation_studio_enabled && eqOpen && <EquationHelper onInsert={insertEq} onClose={() => setEqOpen(false)} />}
       {preferences.equation_studio_enabled && !eqOpen && <button className="eq-fab" onClick={() => setEqOpen(true)} title="Open Equation Studio">∑ fx</button>}
-      {settingsOpen && <SettingsDialog preferences={preferences} referenceStyles={referenceStyles} onCancel={() => setSettingsOpen(false)} onSave={savePreferences} />}
+      {settingsOpen && <SettingsDialog preferences={preferences} referenceStyles={referenceStyles} darkMode={darkMode} onToggleTheme={toggleTheme} onCancel={() => setSettingsOpen(false)} onSave={savePreferences} />}
       {/* <Footer /> */}
     </main>
   )

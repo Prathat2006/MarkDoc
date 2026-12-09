@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 export const DEFAULT_PREFERENCES = {
   quick_reference_styles: ['Default', 'Quad', 'round'],
@@ -41,16 +41,18 @@ function readCachedPreferences(userId) {
 export function usePreferences(userId) {
   const [preferences, setPreferences] = useState(() => readCachedPreferences(userId))
   const [loading, setLoading] = useState(Boolean(userId))
+  const requestVersionRef = useRef(0)
 
   useEffect(() => {
     if (!userId) { setLoading(false); return undefined }
     let active = true
+    const requestVersion = ++requestVersionRef.current
     setPreferences(readCachedPreferences(userId))
     setLoading(true)
     fetch('/api/settings')
       .then(response => response.ok ? response.json() : null)
       .then(value => {
-        if (active && value?.settings) {
+        if (active && requestVersion === requestVersionRef.current && value?.settings) {
           const normalized = normalizePreferences(value.settings)
           setPreferences(normalized)
           localStorage.setItem(preferenceCacheKey(userId), JSON.stringify(normalized))
@@ -63,6 +65,7 @@ export function usePreferences(userId) {
 
   const savePreferences = useCallback(async next => {
     const normalized = normalizePreferences(next)
+    const requestVersion = ++requestVersionRef.current
     const response = await fetch('/api/settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -71,8 +74,10 @@ export function usePreferences(userId) {
     const result = await response.json().catch(() => ({}))
     if (!response.ok) throw new Error(result.detail || 'Could not save settings')
     const saved = normalizePreferences(result.settings ?? normalized)
-    setPreferences(saved)
-    if (userId) localStorage.setItem(preferenceCacheKey(userId), JSON.stringify(saved))
+    if (requestVersion === requestVersionRef.current) {
+      setPreferences(saved)
+      if (userId) localStorage.setItem(preferenceCacheKey(userId), JSON.stringify(saved))
+    }
     return saved
   }, [userId])
 

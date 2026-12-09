@@ -3,16 +3,18 @@
 mod export;
 
 use axum::{
-    extract::{Path, State},
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
     Json, Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
 use pbkdf2::pbkdf2_hmac;
 use rand::{rngs::OsRng, RngCore};
+use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -87,6 +89,23 @@ struct Credentials {
 struct NoteRequest {
     title: Option<String>,
     markdown: Option<String>,
+    #[serde(default)]
+    draft_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ImageAssetRequest {
+    data: String,
+    mime_type: String,
+    filename: Option<String>,
+    note_id: Option<i64>,
+    draft_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AssetScopeQuery {
+    note_id: Option<i64>,
+    draft_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +120,8 @@ struct ExportRequest {
     filename: String,
     #[serde(default = "default_reference")]
     reference: String,
+    note_id: Option<i64>,
+    draft_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -206,6 +227,7 @@ fn database(path: &FsPath) -> rusqlite::Result<Connection> {
              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
              title TEXT NOT NULL,
              markdown TEXT NOT NULL DEFAULT '',
+             local_draft_id TEXT,
              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
              starred INTEGER NOT NULL DEFAULT 0,
@@ -219,6 +241,18 @@ fn database(path: &FsPath) -> rusqlite::Result<Connection> {
              parent_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+         );
+         CREATE TABLE IF NOT EXISTS note_assets (
+             id TEXT PRIMARY KEY,
+             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             note_id INTEGER REFERENCES notes(id) ON DELETE CASCADE,
+             draft_id TEXT,
+             mime_type TEXT NOT NULL,
+             byte_size INTEGER NOT NULL,
+             original_filename TEXT,
+             data BLOB NOT NULL,
+             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+             CHECK ((note_id IS NOT NULL AND draft_id IS NULL) OR (note_id IS NULL AND draft_id IS NOT NULL))
          );
          ",
     )?;
@@ -246,9 +280,15 @@ fn database(path: &FsPath) -> rusqlite::Result<Connection> {
     if !existing.iter().any(|column| column == "last_opened_at") {
         connection.execute("ALTER TABLE notes ADD COLUMN last_opened_at TEXT", [])?;
     }
+    if !existing.iter().any(|column| column == "local_draft_id") {
+        connection.execute("ALTER TABLE notes ADD COLUMN local_draft_id TEXT", [])?;
+    }
     connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_notes_user_folder ON notes(user_id, folder_id);
-         CREATE INDEX IF NOT EXISTS idx_folders_user_parent ON folders(user_id, parent_id);",
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_notes_user_draft ON notes(user_id, local_draft_id) WHERE local_draft_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_folders_user_parent ON folders(user_id, parent_id);
+         CREATE INDEX IF NOT EXISTS idx_note_assets_user_note ON note_assets(user_id, note_id);
+         CREATE INDEX IF NOT EXISTS idx_note_assets_user_draft ON note_assets(user_id, draft_id);",
     )?;
     Ok(connection)
 }
@@ -688,6 +728,199 @@ async fn list_notes(State(state): State<AppState>, headers: HeaderMap) -> Respon
     Json(result).into_response()
 }
 
+const MAX_PASTED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EXPORT_IMAGE_BYTES: i64 = 64 * 1024 * 1024;
+
+fn asset_references(markdown: &str) -> Vec<String> {
+    let pattern = Regex::new(r"markdoc-asset://([A-Za-z0-9_-]{16,80})").expect("asset reference regex");
+    let code_pattern = Regex::new(r"```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`+[^`\n]*?`+").expect("asset code regex");
+    let source = code_pattern.replace_all(markdown, "");
+    let mut references = Vec::new();
+    for captures in pattern.captures_iter(&source) {
+        if let Some(asset_id) = captures.get(1).map(|value| value.as_str()) {
+            if !references.iter().any(|existing| existing == asset_id) {
+                references.push(asset_id.to_owned());
+            }
+        }
+    }
+    references
+}
+
+fn valid_draft_id(draft_id: &str) -> bool {
+    (16..=80).contains(&draft_id.len()) && draft_id.chars().all(|character| character.is_ascii_alphanumeric() || character == '-')
+}
+
+fn validate_asset_references(
+    connection: &Connection,
+    references: &[String],
+    user_id: i64,
+    note_id: Option<i64>,
+    draft_id: Option<&str>,
+) -> Result<(), String> {
+    if references.is_empty() { return Ok(()); }
+    if note_id.is_some() == draft_id.is_some() { return Err("Image references need a valid note or draft".into()); }
+    if draft_id.is_some_and(|value| !valid_draft_id(value)) { return Err("Invalid local draft id".into()); }
+    for asset_id in references {
+        let scope = connection.query_row(
+            "SELECT note_id, draft_id FROM note_assets WHERE id=?1 AND user_id=?2",
+            params![asset_id, user_id],
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?)),
+        ).optional().map_err(|error| error.to_string())?;
+        let belongs = scope.is_some_and(|(asset_note_id, asset_draft_id)| {
+            if let Some(expected_note_id) = note_id {
+                asset_note_id == Some(expected_note_id)
+            } else {
+                asset_note_id.is_none() && asset_draft_id.as_deref() == draft_id
+            }
+        });
+        if !belongs { return Err("An image in this note is missing or no longer belongs to it. Paste the image again.".into()); }
+    }
+    Ok(())
+}
+
+fn validate_draft_save_references(
+    connection: &Connection,
+    references: &[String],
+    user_id: i64,
+    draft_id: &str,
+    note_id: i64,
+) -> Result<(), String> {
+    if !valid_draft_id(draft_id) { return Err("Invalid local draft id".into()); }
+    for asset_id in references {
+        let scope = connection.query_row(
+            "SELECT note_id,draft_id FROM note_assets WHERE id=?1 AND user_id=?2",
+            params![asset_id, user_id],
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?)),
+        ).optional().map_err(|error| error.to_string())?;
+        let belongs = scope.is_some_and(|(asset_note_id, asset_draft_id)| {
+            asset_note_id == Some(note_id) || asset_note_id.is_none() && asset_draft_id.as_deref() == Some(draft_id)
+        });
+        if !belongs { return Err("An image in this note is missing or no longer belongs to it. Paste the image again.".into()); }
+    }
+    Ok(())
+}
+
+fn image_signature_matches(mime_type: &str, data: &[u8]) -> bool {
+    match mime_type {
+        "image/png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => data.starts_with(b"\xff\xd8\xff"),
+        "image/webp" => data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+async fn create_note_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<ImageAssetRequest>,
+) -> Response {
+    if payload.note_id.is_some() == payload.draft_id.is_some() {
+        return json_error(StatusCode::BAD_REQUEST, "Choose the note or local draft that owns this image");
+    }
+    if payload.draft_id.as_deref().is_some_and(|draft_id| !valid_draft_id(draft_id)) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid local draft id");
+    }
+    let data = match STANDARD.decode(&payload.data) {
+        Ok(data) => data,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "The clipboard image data is invalid"),
+    };
+    if data.is_empty() || data.len() > MAX_PASTED_IMAGE_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Each pasted image must be 8 MB or smaller");
+    }
+    if !image_signature_matches(&payload.mime_type, &data) {
+        return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Only valid PNG, JPEG, and WebP images can be pasted");
+    }
+    let connection = match open_database(&state) { Ok(connection) => connection, Err(response) => return response };
+    let user = match current_user(&connection, &headers) { Ok(user) => user, Err(response) => return response };
+    if let Some(note_id) = payload.note_id {
+        let exists = connection.query_row("SELECT 1 FROM notes WHERE id=?1 AND user_id=?2", params![note_id, user.id], |_| Ok(())).optional();
+        match exists {
+            Ok(Some(())) => {}
+            Ok(None) => return json_error(StatusCode::NOT_FOUND, "Note not found"),
+            Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        }
+    }
+    let mut asset_note_id = payload.note_id;
+    let mut asset_draft_id = payload.draft_id.clone();
+    if asset_note_id.is_none() {
+        let saved_draft = connection.query_row(
+            "SELECT id FROM notes WHERE user_id=?1 AND local_draft_id=?2",
+            params![user.id, payload.draft_id],
+            |row| row.get::<_, i64>(0),
+        ).optional();
+        match saved_draft {
+            Ok(Some(note_id)) => { asset_note_id = Some(note_id); asset_draft_id = None; }
+            Ok(None) => {}
+            Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        }
+    }
+    if let Err(error) = connection.execute(
+        "DELETE FROM note_assets WHERE note_id IS NULL AND created_at < datetime('now', '-7 days')", [],
+    ) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
+    let asset_count = if let Some(note_id) = asset_note_id {
+        connection.query_row("SELECT COUNT(*) FROM note_assets WHERE user_id=?1 AND note_id=?2", params![user.id, note_id], |row| row.get::<_, i64>(0))
+    } else {
+        connection.query_row("SELECT COUNT(*) FROM note_assets WHERE user_id=?1 AND note_id IS NULL AND draft_id=?2", params![user.id, asset_draft_id], |row| row.get::<_, i64>(0))
+    };
+    let asset_count = match asset_count {
+        Ok(count) => count,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    if asset_count >= 100 { return json_error(StatusCode::PAYLOAD_TOO_LARGE, "This note has reached the 100-image limit"); }
+    let mut random_id = [0u8; 24];
+    OsRng.fill_bytes(&mut random_id);
+    let asset_id = hex::encode(random_id);
+    match connection.execute(
+        "INSERT INTO note_assets (id,user_id,note_id,draft_id,mime_type,byte_size,original_filename,data) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![asset_id, user.id, asset_note_id, asset_draft_id, payload.mime_type, data.len() as i64, payload.filename, data],
+    ) {
+        Ok(_) => Json(serde_json::json!({"id": asset_id, "mime_type": payload.mime_type, "byte_size": data.len()})).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+async fn read_note_asset(
+    State(state): State<AppState>,
+    Path(asset_id): Path<String>,
+    Query(scope): Query<AssetScopeQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if scope.note_id.is_some() == scope.draft_id.is_some() {
+        return json_error(StatusCode::BAD_REQUEST, "An image must be requested in its note or draft context");
+    }
+    if asset_id.len() != 48 || !asset_id.chars().all(|character| character.is_ascii_hexdigit()) {
+        return json_error(StatusCode::NOT_FOUND, "Image not found");
+    }
+    if scope.draft_id.as_deref().is_some_and(|draft_id| !valid_draft_id(draft_id)) {
+        return json_error(StatusCode::NOT_FOUND, "Image not found");
+    }
+    let connection = match open_database(&state) { Ok(connection) => connection, Err(response) => return response };
+    let user = match current_user(&connection, &headers) { Ok(user) => user, Err(response) => return response };
+    let result = if let Some(note_id) = scope.note_id {
+        connection.query_row(
+            "SELECT mime_type,data FROM note_assets WHERE id=?1 AND user_id=?2 AND note_id=?3",
+            params![asset_id, user.id, note_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        ).optional()
+    } else {
+        connection.query_row(
+            "SELECT mime_type,data FROM note_assets WHERE id=?1 AND user_id=?2 AND note_id IS NULL AND draft_id=?3",
+            params![asset_id, user.id, scope.draft_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        ).optional()
+    };
+    match result {
+        Ok(Some((mime_type, data))) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime_type)
+            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .body(Body::from(data))
+            .unwrap_or_else(|error| json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "Image not found in this note"),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
 async fn create_note(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -716,13 +949,71 @@ async fn create_note(
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, "Note is too large");
     }
     let markdown = payload.markdown.unwrap_or_default();
-    if let Err(error) = connection.execute(
-        "INSERT INTO notes (user_id, title, markdown) VALUES (?1, ?2, ?3)",
-        params![user.id, title, markdown],
-    ) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    let references = asset_references(&markdown);
+    let transaction = match connection.unchecked_transaction() {
+        Ok(transaction) => transaction,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    if payload.draft_id.as_deref().is_some_and(|draft_id| !valid_draft_id(draft_id)) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid local draft id");
     }
-    note_by_id(&connection, connection.last_insert_rowid(), user.id)
+    let existing_note_id = if let Some(draft_id) = payload.draft_id.as_deref() {
+        match transaction.query_row(
+            "SELECT id FROM notes WHERE user_id=?1 AND local_draft_id=?2",
+            params![user.id, draft_id],
+            |row| row.get::<_, i64>(0),
+        ).optional() {
+            Ok(value) => value,
+            Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        }
+    } else { None };
+    let note_id = if let Some(note_id) = existing_note_id {
+        if let Some(draft_id) = payload.draft_id.as_deref() {
+            if let Err(error) = validate_draft_save_references(&transaction, &references, user.id, draft_id, note_id) {
+                return json_error(StatusCode::BAD_REQUEST, error);
+            }
+        }
+        if let Err(error) = transaction.execute(
+            "UPDATE notes SET title=?1,markdown=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND user_id=?4",
+            params![title, markdown, note_id, user.id],
+        ) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
+        note_id
+    } else {
+        if let Err(error) = validate_asset_references(&transaction, &references, user.id, None, payload.draft_id.as_deref()) {
+            return json_error(StatusCode::BAD_REQUEST, error);
+        }
+        if let Err(error) = transaction.execute(
+            "INSERT INTO notes (user_id,title,markdown,local_draft_id) VALUES (?1,?2,?3,?4)",
+            params![user.id, title, markdown, payload.draft_id],
+        ) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
+        transaction.last_insert_rowid()
+    };
+    if let Some(draft_id) = payload.draft_id.as_deref() {
+        if let Err(error) = transaction.execute(
+            "UPDATE note_assets SET note_id=?1,draft_id=NULL WHERE user_id=?2 AND note_id IS NULL AND draft_id=?3",
+            params![note_id, user.id, draft_id],
+        ) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
+    }
+    let existing_assets = match transaction.prepare("SELECT id FROM note_assets WHERE user_id=?1 AND note_id=?2") {
+        Ok(mut statement) => match statement.query_map(params![user.id, note_id], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows.collect::<rusqlite::Result<Vec<_>>>(),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let existing_assets = match existing_assets {
+        Ok(assets) => assets,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    for asset_id in existing_assets {
+        if !references.contains(&asset_id) {
+            if let Err(error) = transaction.execute("DELETE FROM note_assets WHERE id=?1 AND user_id=?2", params![asset_id, user.id]) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+            }
+        }
+    }
+    if let Err(error) = transaction.commit() { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
+    note_by_id(&connection, note_id, user.id)
 }
 
 async fn update_note(
@@ -749,15 +1040,43 @@ async fn update_note(
     if title.chars().count() > 120 || markdown.len() > 2_000_000 {
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, "Note is too large");
     }
-    match connection.execute(
+    let references = asset_references(&markdown);
+    let transaction = match connection.unchecked_transaction() {
+        Ok(transaction) => transaction,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    if let Err(error) = validate_asset_references(&transaction, &references, user.id, Some(note_id), None) {
+        return json_error(StatusCode::BAD_REQUEST, error);
+    }
+    let updated = match transaction.execute(
         "UPDATE notes SET title = ?1, markdown = ?2, updated_at = CURRENT_TIMESTAMP
          WHERE id = ?3 AND user_id = ?4",
         params![title, markdown, note_id, user.id],
     ) {
-        Ok(0) => json_error(StatusCode::NOT_FOUND, "Note not found"),
-        Ok(_) => note_by_id(&connection, note_id, user.id),
-        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        Ok(rows) => rows,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    if updated == 0 { return json_error(StatusCode::NOT_FOUND, "Note not found"); }
+    let existing_assets = match transaction.prepare("SELECT id FROM note_assets WHERE user_id=?1 AND note_id=?2") {
+        Ok(mut statement) => match statement.query_map(params![user.id, note_id], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows.collect::<rusqlite::Result<Vec<_>>>(),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let existing_assets = match existing_assets {
+        Ok(assets) => assets,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    for asset_id in existing_assets {
+        if !references.contains(&asset_id) {
+            if let Err(error) = transaction.execute("DELETE FROM note_assets WHERE id=?1 AND user_id=?2", params![asset_id, user.id]) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+            }
+        }
     }
+    if let Err(error) = transaction.commit() { return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()); }
+    note_by_id(&connection, note_id, user.id)
 }
 
 fn note_by_id(connection: &Connection, note_id: i64, user_id: i64) -> Response {
@@ -905,9 +1224,10 @@ async fn reference_styles(State(state): State<AppState>, headers: HeaderMap) -> 
         Ok(connection) => connection,
         Err(response) => return response,
     };
-    if let Err(response) = current_user(&connection, &headers) {
-        return response;
-    }
+    let user = match current_user(&connection, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
     let mut styles = match fs::read_dir(state.references.as_ref()) {
         Ok(entries) => entries
             .filter_map(Result::ok)
@@ -1126,6 +1446,42 @@ async fn export_document(
             ),
         );
     }
+    let asset_ids = asset_references(&payload.markdown);
+    let mut assets = std::collections::HashMap::new();
+    if !asset_ids.is_empty() {
+        if let Err(error) = validate_asset_references(
+            &connection,
+            &asset_ids,
+            user.id,
+            payload.note_id,
+            payload.draft_id.as_deref(),
+        ) {
+            return json_error(StatusCode::BAD_REQUEST, error);
+        }
+        let total_bytes = match asset_ids.iter().try_fold(0i64, |total, asset_id| {
+            connection.query_row(
+                "SELECT byte_size FROM note_assets WHERE id=?1 AND user_id=?2",
+                params![asset_id, user.id],
+                |row| row.get::<_, i64>(0),
+            ).map(|size| total + size)
+        }) {
+            Ok(total) => total,
+            Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        };
+        if total_bytes > MAX_EXPORT_IMAGE_BYTES {
+            return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Images in this export exceed the 64 MB limit");
+        }
+        for asset_id in asset_ids {
+            match connection.query_row(
+                "SELECT mime_type,data FROM note_assets WHERE id=?1 AND user_id=?2",
+                params![asset_id, user.id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            ) {
+                Ok(asset) => { assets.insert(asset_id, asset); }
+                Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+            }
+        }
+    }
     let references = state.references.clone();
     let tools = state.tools.clone();
     let puppeteer_config = state.puppeteer_config.clone();
@@ -1134,6 +1490,7 @@ async fn export_document(
             markdown: &payload.markdown,
             filename: &payload.filename,
             reference: &payload.reference,
+            assets: &assets,
             references: &references,
             tools: &tools,
             puppeteer_config: &puppeteer_config,
@@ -1267,12 +1624,15 @@ fn api_router(state: AppState) -> Router {
         .route("/api/notes/{note_id}/star", patch(set_note_star))
         .route("/api/notes/{note_id}/folder", patch(set_note_folder))
         .route("/api/notes/{note_id}/open", post(mark_note_open))
+        .route("/api/assets", post(create_note_asset))
+        .route("/api/assets/{asset_id}", get(read_note_asset))
         .route("/api/folders", get(list_folders).post(create_folder))
         .route("/api/folders/{folder_id}", put(update_folder).delete(delete_folder))
         .route("/api/reference-styles", get(reference_styles))
         .route("/api/settings", get(get_user_settings).put(update_user_settings))
         .route("/api/render-tikz", post(render_tikz_preview))
         .route("/api/export", post(export_document))
+        .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
         .with_state(state.clone());
     let static_files = ServeDir::new(state.frontend.as_ref())
         .not_found_service(ServeFile::new(state.frontend.join("index.html")));

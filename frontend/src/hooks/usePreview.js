@@ -7,15 +7,17 @@ import {
   renderMath,
   renderMermaid,
   renderTikz,
+  resolveLocalAssetReferences,
 } from '../lib/markdown.js'
 
-export function usePreview(markdown, graphvizDiagrams, tikzDiagrams) {
+export function usePreview(markdown, graphvizDiagrams, tikzDiagrams, noteId, draftId) {
   return useMemo(() => {
     try {
       // Process math while every diagram is still a fenced code block. Once a
       // diagram becomes raw HTML/SVG, math delimiters in its source must not be
       // interpreted as equations.
-      const math = renderMath(normalizeIndentedCode(markdown))
+      const withLocalAssets = resolveLocalAssetReferences(normalizeIndentedCode(markdown), noteId, draftId)
+      const math = renderMath(withLocalAssets)
       const withGraphviz = renderGraphviz(math.source, graphvizDiagrams)
       const withMermaid = renderMermaid(withGraphviz)
       const source = renderTikz(withMermaid, tikzDiagrams)
@@ -34,5 +36,5 @@ export function usePreview(markdown, graphvizDiagrams, tikzDiagrams) {
         return { __html: `<div class="preview-render-error">Preview could not be rendered. Your Markdown is still available in the editor.</div>` }
       }
     }
-  }, [markdown, graphvizDiagrams, tikzDiagrams])
+  }, [markdown, graphvizDiagrams, tikzDiagrams, noteId, draftId])
 }

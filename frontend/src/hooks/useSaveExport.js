@@ -9,6 +9,7 @@ export function useSaveExport({
   markdownRef,
   filenameRef,
   noteIdRef,
+  draftIdRef,
   revisionRef,
   dirtyRef,
   documentKeyRef,
@@ -80,6 +81,7 @@ export function useSaveExport({
             markdown: markdownRef.current,
             filename: filenameRef.current,
             noteId: noteIdRef.current,
+            draftId: draftIdRef.current,
             revision: revisionRef.current,
             documentKey: documentKeyRef.current,
           }
@@ -87,7 +89,7 @@ export function useSaveExport({
           const response = await fetch(snapshot.noteId ? `/api/notes/${snapshot.noteId}` : '/api/notes', {
             method: snapshot.noteId ? 'PUT' : 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title: snapshot.filename || 'Untitled note', markdown: snapshot.markdown }),
+            body: JSON.stringify({ title: snapshot.filename || 'Untitled note', markdown: snapshot.markdown, draft_id: snapshot.draftId }),
           })
           const note = await response.json().catch(() => null)
           if (!response.ok) throw new Error(note?.detail || 'Could not save note')
@@ -133,7 +135,14 @@ export function useSaveExport({
       const response = await fetch('/api/export', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ markdown, filename: `${filename || 'document'}.md`, reference }),
+        body: JSON.stringify({
+          markdown,
+          filename: `${filename || 'document'}.md`,
+          reference,
+          ...(noteIdRef.current != null
+            ? { note_id: noteIdRef.current }
+            : { draft_id: draftIdRef.current }),
+        }),
       })
       if (!response.ok) { const body = await response.json(); throw new Error(body.detail || 'Export failed') }
       const blob = await response.blob()

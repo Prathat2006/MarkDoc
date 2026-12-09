@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import re
 import hashlib
 import hmac
@@ -74,11 +75,22 @@ class ExportRequest(BaseModel):
     markdown: str = Field(..., min_length=1, max_length=2_000_000)
     filename: str = Field(default="document.md", max_length=100)
     reference: str = Field(default="Default", max_length=120)
+    note_id: int | None = None
+    draft_id: str | None = Field(default=None, max_length=80)
 
 
 class NoteRequest(BaseModel):
     title: str = Field(default="Untitled note", max_length=120)
     markdown: str = Field(default="", max_length=2_000_000)
+    draft_id: str | None = Field(default=None, max_length=80)
+
+
+class ImageAssetRequest(BaseModel):
+    data: str = Field(..., max_length=11_200_000)
+    mime_type: str = Field(..., max_length=40)
+    filename: str | None = Field(default=None, max_length=255)
+    note_id: int | None = None
+    draft_id: str | None = Field(default=None, max_length=80)
 
 
 class FolderRequest(BaseModel):
@@ -158,6 +170,7 @@ def init_db() -> None:
                 user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
                 title TEXT NOT NULL,
                 markdown TEXT NOT NULL DEFAULT '',
+                local_draft_id TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
@@ -171,6 +184,8 @@ def init_db() -> None:
             connection.execute("ALTER TABLE notes ADD COLUMN folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL")
         if "last_opened_at" not in columns:
             connection.execute("ALTER TABLE notes ADD COLUMN last_opened_at TEXT")
+        if "local_draft_id" not in columns:
+            connection.execute("ALTER TABLE notes ADD COLUMN local_draft_id TEXT")
         connection.execute("""CREATE TABLE IF NOT EXISTS folders (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -180,7 +195,23 @@ def init_db() -> None:
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_notes_user_folder ON notes(user_id, folder_id)")
+        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_notes_user_draft ON notes(user_id, local_draft_id) WHERE local_draft_id IS NOT NULL")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_folders_user_parent ON folders(user_id, parent_id)")
+        connection.execute("""CREATE TABLE IF NOT EXISTS note_assets (
+            id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            note_id INTEGER REFERENCES notes(id) ON DELETE CASCADE,
+            draft_id TEXT,
+            mime_type TEXT NOT NULL,
+            byte_size INTEGER NOT NULL,
+            original_filename TEXT,
+            data BLOB NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK ((note_id IS NOT NULL AND draft_id IS NULL) OR (note_id IS NULL AND draft_id IS NOT NULL))
+        )""")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_note_assets_user_note ON note_assets(user_id, note_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_note_assets_user_draft ON note_assets(user_id, draft_id)")
+        connection.execute("DELETE FROM note_assets WHERE note_id IS NULL AND created_at < datetime('now', '-7 days')")
         connection.execute("""CREATE TABLE IF NOT EXISTS user_preferences (
             user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
             settings_json TEXT NOT NULL DEFAULT '{}',
@@ -424,7 +455,12 @@ def resolve_reference_doc(style: str) -> Path | None:
     return REFERENCE_DOC if REFERENCE_DOC.exists() else None
 
 
-def convert_md_file(file_bytes: bytes, filename: str, reference_doc: Path | None = None) -> str:
+def convert_md_file(
+    file_bytes: bytes,
+    filename: str,
+    reference_doc: Path | None = None,
+    assets: dict[str, tuple[str, bytes]] | None = None,
+) -> str:
     """
     Save Markdown to a temporary file and convert it to DOCX with Pandoc.
 
@@ -450,6 +486,8 @@ def convert_md_file(file_bytes: bytes, filename: str, reference_doc: Path | None
     output_path = OUTPUT_FOLDER / f"{file_id}.docx"
 
     markdown = file_bytes.decode("utf-8")
+    if assets:
+        markdown = _rewrite_export_asset_references(markdown, assets, job_dir)
 
     # Tidy HTML tables (whitespace only)
     markdown = preprocess_markdown(markdown)
@@ -848,14 +886,186 @@ def list_notes(user=Depends(current_user)):
         ).fetchall()]
 
 
+ASSET_REFERENCE_RE = re.compile(r"markdoc-asset://([A-Za-z0-9_-]{16,80})")
+ASSET_DRAFT_ID_RE = re.compile(r"^[A-Za-z0-9-]{16,80}$")
+ASSET_CODE_RE = re.compile(r"```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`+[^`\n]*?`+")
+MAX_PASTED_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_EXPORT_IMAGE_BYTES = 64 * 1024 * 1024
+ASSET_MIME_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
+
+
+def _rewrite_export_asset_references(markdown: str, assets: dict[str, tuple[str, bytes]], job_dir: Path) -> str:
+    # Keep code examples untouched while rewriting both Markdown and HTML image references.
+    block_tokens = []
+
+    def protect_code(match: re.Match[str]) -> str:
+        block_tokens.append(match.group(0))
+        return f"\x00EXPORTCODE{len(block_tokens) - 1}\x00"
+
+    source = ASSET_CODE_RE.sub(protect_code, markdown)
+    filenames: dict[str, str] = {}
+    for asset_id, (mime_type, data) in assets.items():
+        extension = ASSET_MIME_EXTENSIONS.get(mime_type)
+        if not extension:
+            raise RuntimeError("An image in this document has an unsupported type.")
+        filename = f"markdoc-image-{asset_id}.{extension}"
+        (job_dir / filename).write_bytes(data)
+        filenames[asset_id] = filename
+    for asset_id, filename in filenames.items():
+        source = source.replace(f"markdoc-asset://{asset_id}", filename)
+    return re.sub(r"\x00EXPORTCODE(\d+)\x00", lambda match: block_tokens[int(match.group(1))], source)
+
+
+def _asset_references(markdown: str) -> list[str]:
+    source = ASSET_CODE_RE.sub("", markdown or "")
+    return list(dict.fromkeys(ASSET_REFERENCE_RE.findall(source)))
+
+
+def _validate_asset_references(connection, references: list[str], user_id: int, *, note_id: int | None = None, draft_id: str | None = None) -> None:
+    if not references:
+        return
+    if (note_id is None) == (draft_id is None):
+        raise HTTPException(status_code=400, detail="Image references need a valid note or draft")
+    if draft_id is not None and not ASSET_DRAFT_ID_RE.fullmatch(draft_id):
+        raise HTTPException(status_code=400, detail="Invalid local draft id")
+    placeholders = ",".join("?" for _ in references)
+    rows = connection.execute(
+        f"SELECT id, note_id, draft_id FROM note_assets WHERE user_id = ? AND id IN ({placeholders})",
+        (user_id, *references),
+    ).fetchall()
+    owned = {row["id"]: row for row in rows}
+    for asset_id in references:
+        row = owned.get(asset_id)
+        matches_scope = row and (row["note_id"] == note_id if note_id is not None else row["note_id"] is None and row["draft_id"] == draft_id)
+        if not matches_scope:
+            raise HTTPException(status_code=400, detail="An image in this note is missing or no longer belongs to it. Paste the image again.")
+
+
+def _validate_draft_save_references(connection, references: list[str], user_id: int, draft_id: str, note_id: int) -> None:
+    if not ASSET_DRAFT_ID_RE.fullmatch(draft_id):
+        raise HTTPException(status_code=400, detail="Invalid local draft id")
+    for asset_id in references:
+        row = connection.execute(
+            "SELECT note_id, draft_id FROM note_assets WHERE id = ? AND user_id = ?", (asset_id, user_id)
+        ).fetchone()
+        matches_scope = row and (row["note_id"] == note_id or row["note_id"] is None and row["draft_id"] == draft_id)
+        if not matches_scope:
+            raise HTTPException(status_code=400, detail="An image in this note is missing or no longer belongs to it. Paste the image again.")
+
+
+def _image_signature_matches(mime_type: str, data: bytes) -> bool:
+    if mime_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime_type == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if mime_type == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+@app.post("/api/assets")
+def create_note_asset(payload: ImageAssetRequest, user=Depends(current_user)):
+    if (payload.note_id is None) == (payload.draft_id is None):
+        raise HTTPException(status_code=400, detail="Choose the note or local draft that owns this image")
+    if payload.draft_id is not None and not ASSET_DRAFT_ID_RE.fullmatch(payload.draft_id):
+        raise HTTPException(status_code=400, detail="Invalid local draft id")
+    try:
+        image_data = base64.b64decode(payload.data, validate=True)
+    except (ValueError, binascii.Error):
+        raise HTTPException(status_code=400, detail="The clipboard image data is invalid") from None
+    if not image_data or len(image_data) > MAX_PASTED_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Each pasted image must be 8 MB or smaller")
+    if not _image_signature_matches(payload.mime_type, image_data):
+        raise HTTPException(status_code=415, detail="Only valid PNG, JPEG, and WebP images can be pasted")
+
+    asset_id = secrets.token_hex(24)
+    with get_db() as connection:
+        if payload.note_id is not None and not connection.execute(
+            "SELECT 1 FROM notes WHERE id = ? AND user_id = ?", (payload.note_id, user["id"])
+        ).fetchone():
+            raise HTTPException(status_code=404, detail="Note not found")
+        asset_note_id = payload.note_id
+        asset_draft_id = payload.draft_id
+        if asset_note_id is None:
+            saved_draft = connection.execute(
+                "SELECT id FROM notes WHERE user_id = ? AND local_draft_id = ?", (user["id"], payload.draft_id)
+            ).fetchone()
+            if saved_draft:
+                asset_note_id = saved_draft["id"]
+                asset_draft_id = None
+        count_query = "SELECT COUNT(*) FROM note_assets WHERE user_id = ? AND note_id = ?" if asset_note_id is not None else "SELECT COUNT(*) FROM note_assets WHERE user_id = ? AND note_id IS NULL AND draft_id = ?"
+        scope_id = asset_note_id if asset_note_id is not None else asset_draft_id
+        asset_count = connection.execute(count_query, (user["id"], scope_id)).fetchone()[0]
+        if asset_count >= 100:
+            raise HTTPException(status_code=413, detail="This note has reached the 100-image limit")
+        connection.execute("DELETE FROM note_assets WHERE note_id IS NULL AND created_at < datetime('now', '-7 days')")
+        connection.execute(
+            "INSERT INTO note_assets (id, user_id, note_id, draft_id, mime_type, byte_size, original_filename, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (asset_id, user["id"], asset_note_id, asset_draft_id, payload.mime_type, len(image_data), payload.filename, image_data),
+        )
+    return {"id": asset_id, "mime_type": payload.mime_type, "byte_size": len(image_data)}
+
+
+@app.get("/api/assets/{asset_id}")
+def read_note_asset(asset_id: str, note_id: int | None = None, draft_id: str | None = None, user=Depends(current_user)):
+    if (note_id is None) == (draft_id is None):
+        raise HTTPException(status_code=400, detail="An image must be requested in its note or draft context")
+    if not re.fullmatch(r"[a-f0-9]{48}", asset_id):
+        raise HTTPException(status_code=404, detail="Image not found")
+    if draft_id is not None and not ASSET_DRAFT_ID_RE.fullmatch(draft_id):
+        raise HTTPException(status_code=404, detail="Image not found")
+    with get_db() as connection:
+        if note_id is not None:
+            row = connection.execute(
+                "SELECT mime_type, data FROM note_assets WHERE id = ? AND user_id = ? AND note_id = ?",
+                (asset_id, user["id"], note_id),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT mime_type, data FROM note_assets WHERE id = ? AND user_id = ? AND note_id IS NULL AND draft_id = ?",
+                (asset_id, user["id"], draft_id),
+            ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Image not found in this note")
+    return Response(content=row["data"], media_type=row["mime_type"], headers={"Cache-Control": "private, max-age=3600"})
+
+
 @app.post("/api/notes")
 def create_note(payload: NoteRequest, user=Depends(current_user)):
     with get_db() as connection:
-        cursor = connection.execute(
-            "INSERT INTO notes (user_id, title, markdown) VALUES (?, ?, ?)",
-            (user["id"], payload.title.strip() or "Untitled note", payload.markdown),
-        )
-        note_id = cursor.lastrowid
+        references = _asset_references(payload.markdown)
+        note_id = None
+        if payload.draft_id:
+            existing = connection.execute(
+                "SELECT id FROM notes WHERE user_id = ? AND local_draft_id = ?", (user["id"], payload.draft_id)
+            ).fetchone()
+            note_id = existing["id"] if existing else None
+        if note_id is not None:
+            _validate_draft_save_references(connection, references, user["id"], payload.draft_id, note_id)
+            connection.execute(
+                "UPDATE notes SET title = ?, markdown = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?",
+                (payload.title.strip() or "Untitled note", payload.markdown, note_id, user["id"]),
+            )
+        else:
+            _validate_asset_references(connection, references, user["id"], draft_id=payload.draft_id)
+            cursor = connection.execute(
+                "INSERT INTO notes (user_id, title, markdown, local_draft_id) VALUES (?, ?, ?, ?)",
+                (user["id"], payload.title.strip() or "Untitled note", payload.markdown, payload.draft_id),
+            )
+            note_id = cursor.lastrowid
+        if payload.draft_id:
+            connection.execute(
+                "UPDATE note_assets SET note_id = ?, draft_id = NULL WHERE user_id = ? AND note_id IS NULL AND draft_id = ?",
+                (note_id, user["id"], payload.draft_id),
+            )
+        if references:
+            placeholders = ",".join("?" for _ in references)
+            connection.execute(
+                f"DELETE FROM note_assets WHERE user_id = ? AND note_id = ? AND id NOT IN ({placeholders})",
+                (user["id"], note_id, *references),
+            )
+        else:
+            connection.execute("DELETE FROM note_assets WHERE user_id = ? AND note_id = ?", (user["id"], note_id))
         row = connection.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
     return dict(row)
 
@@ -866,10 +1076,17 @@ def update_note(note_id: int, payload: NoteRequest, user=Depends(current_user)):
     with get_db() as connection:
         if not connection.execute("SELECT 1 FROM notes WHERE id = ? AND user_id = ?", (note_id, user["id"])).fetchone():
             raise HTTPException(status_code=404, detail="Note not found")
+        references = _asset_references(payload.markdown)
+        _validate_asset_references(connection, references, user["id"], note_id=note_id)
         connection.execute(
             "UPDATE notes SET title = ?, markdown = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?",
             (title, payload.markdown, note_id, user["id"]),
         )
+        if references:
+            placeholders = ",".join("?" for _ in references)
+            connection.execute(f"DELETE FROM note_assets WHERE user_id = ? AND note_id = ? AND id NOT IN ({placeholders})", (user["id"], note_id, *references))
+        else:
+            connection.execute("DELETE FROM note_assets WHERE user_id = ? AND note_id = ?", (user["id"], note_id))
         row = connection.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
     return dict(row)
 
@@ -1020,7 +1237,7 @@ def update_user_settings(payload: SettingsRequest, user=Depends(current_user)):
 
 
 @app.post("/api/export")
-def export_document(payload: ExportRequest, _user=Depends(current_user)):
+def export_document(payload: ExportRequest, user=Depends(current_user)):
     filename = Path(payload.filename).name
     if not filename.lower().endswith(".md"):
         filename += ".md"
@@ -1030,11 +1247,35 @@ def export_document(payload: ExportRequest, _user=Depends(current_user)):
             status_code=400,
             detail="Unknown reference style. Available: " + ", ".join(style_ids),
         )
+    references = _asset_references(payload.markdown)
+    assets: dict[str, tuple[str, bytes]] = {}
+    if references:
+        with get_db() as connection:
+            _validate_asset_references(
+                connection,
+                references,
+                user["id"],
+                note_id=payload.note_id,
+                draft_id=payload.draft_id,
+            )
+            placeholders = ",".join("?" for _ in references)
+            total_bytes = connection.execute(
+                f"SELECT COALESCE(SUM(byte_size), 0) FROM note_assets WHERE user_id = ? AND id IN ({placeholders})",
+                (user["id"], *references),
+            ).fetchone()[0]
+            if total_bytes > MAX_EXPORT_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Images in this export exceed the 64 MB limit")
+            rows = connection.execute(
+                f"SELECT id, mime_type, data FROM note_assets WHERE user_id = ? AND id IN ({placeholders})",
+                (user["id"], *references),
+            ).fetchall()
+            assets = {row["id"]: (row["mime_type"], row["data"]) for row in rows}
     try:
         output_path = convert_md_file(
             payload.markdown.encode("utf-8"),
             filename,
             resolve_reference_doc(payload.reference),
+            assets,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
