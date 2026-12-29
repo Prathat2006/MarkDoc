@@ -63,6 +63,8 @@ RUN uv sync --frozen --no-install-project --no-dev
 # Copy root backend files, puppeteer config, and built frontend assets
 COPY main.py reference.docx* puppeteer-config.json ./
 COPY references/ ./references/
+COPY skills/ ./skills/
+COPY mcp-server/ ./mcp-server/
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
 # Install root project into the venv

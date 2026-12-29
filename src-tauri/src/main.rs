@@ -4,7 +4,7 @@ mod export;
 
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    net::SocketAddr,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -35,6 +36,76 @@ const SESSION_COOKIE: &str = "mdtodocx_session";
 const SESSION_TTL_SECONDS: i64 = 60 * 60 * 24 * 14;
 const SESSION_MAX_TTL_SECONDS: i64 = 60 * 60 * 24 * 90;
 const PBKDF2_ROUNDS: u32 = 310_000;
+const MCP_USER_HEADER: &str = "x-markdoc-mcp-user";
+
+const BUNDLED_SKILLS: &[(&str, &str, &str)] = &[
+    (
+        "markdoc-notes",
+        "MarkDoc Notes",
+        "Search before creating, organize folders, edit safely with replace_in_note, and confirm before deleting.",
+    ),
+    (
+        "markdoc-export",
+        "MarkDoc Export",
+        "Select reference styles, follow MarkDoc Markdown rules (fenced code, TikZ, HTML tables), and export DOCX cleanly.",
+    ),
+];
+
+fn skills_directory(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if cfg!(debug_assertions) {
+        Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("skills"))
+    } else {
+        Ok(app
+            .path()
+            .resource_dir()
+            .map_err(|error| error.to_string())?
+            .join("skills"))
+    }
+}
+
+fn user_home_directory() -> Result<PathBuf, String> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| "Could not determine the user home directory.".into())
+}
+
+#[tauri::command]
+fn install_skill(app: tauri::AppHandle, skill_id: String, agent: String) -> Result<String, String> {
+    if !BUNDLED_SKILLS.iter().any(|(id, _, _)| *id == skill_id) {
+        return Err(format!("Unknown skill: {skill_id}"));
+    }
+    let home = user_home_directory()?;
+    let target_root = match agent.as_str() {
+        "claude" => home.join(".claude").join("skills"),
+        "opencode" => home.join(".config").join("opencode").join("skills"),
+        "codex" => home.join(".agents").join("skills"),
+        _ => return Err(format!("Unsupported agent target: {agent}")),
+    };
+    let source_path = skills_directory(&app)?.join(&skill_id).join("SKILL.md");
+    if !source_path.is_file() {
+        return Err(format!(
+            "Bundled skill file is missing: {}",
+            source_path.display()
+        ));
+    }
+    let contents = fs::read_to_string(&source_path)
+        .map_err(|error| format!("Could not read skill file: {error}"))?;
+    let destination_dir = target_root.join(&skill_id);
+    fs::create_dir_all(&destination_dir)
+        .map_err(|error| format!("Could not create {}: {error}", destination_dir.display()))?;
+    let destination = destination_dir.join("SKILL.md");
+    fs::write(&destination, contents).map_err(|error| {
+        format!(
+            "Could not install skill to {}: {error}",
+            destination.display()
+        )
+    })?;
+    Ok(destination.to_string_lossy().into_owned())
+}
 
 #[tauri::command]
 fn save_export_file(path: String, contents: Vec<u8>) -> Result<serde_json::Value, String> {
@@ -188,6 +259,7 @@ fn get_startup_markdown_file() -> Result<Option<StartupMarkdownFile>, String> {
 struct AppState {
     database: Arc<PathBuf>,
     references: Arc<PathBuf>,
+    skills: Arc<PathBuf>,
     frontend: Arc<PathBuf>,
     tools: Arc<export::ToolPaths>,
     puppeteer_config: Arc<PathBuf>,
@@ -587,52 +659,124 @@ fn set_session_cookie(response: &mut Response, token: &str) {
     }
 }
 
-fn current_user(connection: &Connection, headers: &HeaderMap) -> Result<User, Response> {
-    let Some(token) = session_cookie(headers) else {
-        return Err(json_error(StatusCode::UNAUTHORIZED, "Please log in"));
-    };
-    let current_time = now();
-    let user = connection
+fn user_mcp_enabled(connection: &Connection, user_id: i64) -> bool {
+    let stored = connection
         .query_row(
-            "SELECT u.id, COALESCE(u.email, u.username), u.is_admin, u.is_blocked, s.absolute_expires_at
-             FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.id_hash = ?1 AND s.expires_at > ?2 AND s.absolute_expires_at > ?2",
-            params![session_hash(&token), current_time],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, bool>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            },
+            "SELECT settings_json FROM user_preferences WHERE user_id=?1",
+            [user_id],
+            |row| row.get::<_, String>(0),
         )
         .optional()
-        .map_err(|error| json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    match user {
-        Some((_, _, _, true, _)) | None => Err(json_error(
-            StatusCode::UNAUTHORIZED,
-            "Session is invalid or the account is blocked",
-        )),
-        Some((id, email, is_admin, false, absolute_expires_at)) => {
-            let expires_at = (current_time + SESSION_TTL_SECONDS).min(absolute_expires_at);
-            connection
-                .execute(
-                    "UPDATE sessions SET expires_at = ?1 WHERE id_hash = ?2",
-                    params![expires_at, session_hash(&token)],
-                )
-                .map_err(|error| {
-                    json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
-                })?;
-            Ok(User {
-                id,
-                username: email.clone(),
-                email,
-                is_admin,
-            })
-        }
+        .ok()
+        .flatten();
+    stored
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+        .and_then(|value| {
+            value
+                .get("mcp_enabled")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(true)
+}
+
+fn current_user(connection: &Connection, headers: &HeaderMap) -> Result<User, Response> {
+    if let Some(token) = session_cookie(headers) {
+        let current_time = now();
+        let user = connection
+            .query_row(
+                "SELECT u.id, COALESCE(u.email, u.username), u.is_admin, u.is_blocked, s.absolute_expires_at
+                 FROM sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.id_hash = ?1 AND s.expires_at > ?2 AND s.absolute_expires_at > ?2",
+                params![session_hash(&token), current_time],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        return match user {
+            Some((_, _, _, true, _)) | None => Err(json_error(
+                StatusCode::UNAUTHORIZED,
+                "Session is invalid or the account is blocked",
+            )),
+            Some((id, email, is_admin, false, absolute_expires_at)) => {
+                let expires_at = (current_time + SESSION_TTL_SECONDS).min(absolute_expires_at);
+                connection
+                    .execute(
+                        "UPDATE sessions SET expires_at = ?1 WHERE id_hash = ?2",
+                        params![expires_at, session_hash(&token)],
+                    )
+                    .map_err(|error| {
+                        json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                    })?;
+                Ok(User {
+                    id,
+                    username: email.clone(),
+                    email,
+                    is_admin,
+                })
+            }
+        };
     }
+
+    if let Some(raw_user_id) = headers.get(MCP_USER_HEADER) {
+        let user_id = raw_user_id
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()))
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|id| *id > 0)
+            .ok_or_else(|| {
+                json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid X-MarkDoc-MCP-User header",
+                )
+            })?;
+        let row = connection
+            .query_row(
+                "SELECT id, COALESCE(email, username), is_admin, is_blocked FROM users WHERE id = ?1",
+                [user_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        return match row {
+            Some((_, _, _, true)) | None => Err(json_error(
+                StatusCode::UNAUTHORIZED,
+                "MCP user not found or account is blocked",
+            )),
+            Some((id, email, is_admin, false)) => {
+                if !user_mcp_enabled(connection, id) {
+                    return Err(json_error(
+                        StatusCode::FORBIDDEN,
+                        "MCP access is disabled in Settings",
+                    ));
+                }
+                Ok(User {
+                    id,
+                    username: email.clone(),
+                    email,
+                    is_admin,
+                })
+            }
+        };
+    }
+
+    Err(json_error(StatusCode::UNAUTHORIZED, "Please log in"))
 }
 
 fn open_database(state: &AppState) -> Result<Connection, Response> {
@@ -2109,7 +2253,8 @@ fn default_user_settings() -> serde_json::Value {
         "new_note_joiner": "-",
         "autosave_enabled": false,
         "autosave_interval_seconds": 10,
-        "layout_mode": "auto"
+        "layout_mode": "auto",
+        "mcp_enabled": true
     })
 }
 
@@ -2129,6 +2274,7 @@ fn normalize_user_settings(
             "autosave_enabled",
             "autosave_interval_seconds",
             "layout_mode",
+            "mcp_enabled",
         ] {
             if let Some(value) = source.get(key) {
                 target.insert(key.to_owned(), value.clone());
@@ -2163,6 +2309,7 @@ fn normalize_user_settings(
         "line_numbers_enabled",
         "new_note_numbering",
         "autosave_enabled",
+        "mcp_enabled",
     ] {
         if !settings.get(key).is_some_and(serde_json::Value::is_boolean) {
             settings[key] = default_user_settings()[key].clone();
@@ -2279,6 +2426,65 @@ async fn update_user_settings(
         Ok(_) => Json(serde_json::json!({"settings": settings})).into_response(),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
+}
+
+async fn list_skills(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let Err(response) = current_user(&connection, &headers) {
+        return response;
+    }
+    let skills = BUNDLED_SKILLS
+        .iter()
+        .filter(|(id, _, _)| state.skills.join(id).join("SKILL.md").is_file())
+        .map(|(id, name, description)| {
+            serde_json::json!({
+                "id": id,
+                "name": name,
+                "description": description,
+                "filename": "SKILL.md"
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(serde_json::json!({ "skills": skills })).into_response()
+}
+
+async fn download_skill(
+    State(state): State<AppState>,
+    Path(skill_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let connection = match open_database(&state) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let Err(response) = current_user(&connection, &headers) {
+        return response;
+    }
+    if !BUNDLED_SKILLS.iter().any(|(id, _, _)| *id == skill_id) {
+        return json_error(StatusCode::NOT_FOUND, "Skill not found");
+    }
+    let skill_path = state.skills.join(&skill_id).join("SKILL.md");
+    let contents = match fs::read_to_string(&skill_path) {
+        Ok(value) => value,
+        Err(_) => return json_error(StatusCode::NOT_FOUND, "Skill file is missing"),
+    };
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{skill_id}-SKILL.md\""),
+        )
+        .body(Body::from(contents))
+        .unwrap_or_else(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "Response error"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 async fn admin_users(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2558,6 +2764,18 @@ async fn guard_local_origin(
     if host != Some(expected_host) || origin.is_some_and(|value| value != state.origin.as_str()) {
         return json_error(StatusCode::FORBIDDEN, "Invalid desktop app origin");
     }
+    if request.headers().contains_key(MCP_USER_HEADER) {
+        let peer_is_loopback = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|info| info.0.ip().is_loopback());
+        if !peer_is_loopback {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "Tokenless MCP access is only allowed from loopback clients.",
+            );
+        }
+    }
     let mut response = next.run(request).await;
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -2610,6 +2828,8 @@ fn api_router(state: AppState) -> Router {
             "/api/settings",
             get(get_user_settings).put(update_user_settings),
         )
+        .route("/api/skills", get(list_skills))
+        .route("/api/skills/{skill_id}", get(download_skill))
         .route("/api/render-tikz", post(render_tikz_preview))
         .route("/api/export", post(export_document))
         .layer(DefaultBodyLimit::max(MAX_CUSTOM_TEMPLATE_BODY_BYTES))
@@ -2715,10 +2935,12 @@ fn main() {
             exit_application,
             read_dropped_image,
             get_theme_preference,
-            set_theme_preference
+            set_theme_preference,
+            install_skill
         ])
         .setup(|app| {
             let (database_path, references, frontend, puppeteer_config) = app_paths(app.handle())?;
+            let skills = skills_directory(app.handle())?;
             if let Some(parent) = database_path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -2736,6 +2958,7 @@ fn main() {
             let state = AppState {
                 database: Arc::new(database_path),
                 references: Arc::new(references),
+                skills: Arc::new(skills),
                 frontend: Arc::new(frontend),
                 tools: Arc::new(export::ToolPaths {
                     resource_dir: app.path().resource_dir()?,
@@ -2748,16 +2971,37 @@ fn main() {
             let router = api_router(state);
             println!("MarkDoc API listening on {origin}");
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = axum::serve(listener, router).await {
+                if let Err(error) = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                {
                     eprintln!("Desktop API server failed: {error}");
                 }
             });
 
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(origin.parse()?))
-                .title("MarkDoc — Markdown to Word")
-                .inner_size(1440.0, 960.0)
-                .min_inner_size(800.0, 600.0)
-                .build()?;
+            let main_window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(origin.parse()?))
+                    .title("MarkDoc — Markdown to Word")
+                    .inner_size(1440.0, 960.0)
+                    .min_inner_size(800.0, 600.0)
+                    .build()?;
+            #[cfg(windows)]
+            {
+                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                use windows_core::Interface;
+                let _ = main_window.with_webview(|webview| unsafe {
+                    if let Ok(core) = webview.controller().CoreWebView2() {
+                        if let Ok(settings) = core.Settings() {
+                            if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                                let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+                            }
+                        }
+                    }
+                });
+            }
+            let _ = main_window;
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -2809,6 +3053,9 @@ mod tests {
         let references = temp.path().join("references");
         fs::create_dir_all(&references).unwrap();
         fs::write(references.join("Default.docx"), b"template").unwrap();
+        let skills = temp.path().join("skills");
+        fs::create_dir_all(skills.join("markdoc-notes")).unwrap();
+        fs::write(skills.join("markdoc-notes").join("SKILL.md"), "# Notes").unwrap();
         let frontend = temp.path().join("frontend");
         fs::create_dir_all(&frontend).unwrap();
         fs::write(frontend.join("index.html"), "<h1>MarkDoc</h1>").unwrap();
@@ -2816,6 +3063,7 @@ mod tests {
         let app = api_router(AppState {
             database: Arc::new(database_path),
             references: Arc::new(references),
+            skills: Arc::new(skills),
             frontend: Arc::new(frontend),
             tools: Arc::new(export::ToolPaths {
                 resource_dir: PathBuf::from(""),
@@ -2924,7 +3172,97 @@ mod tests {
             .header(header::ORIGIN, "https://example.com")
             .body(Body::empty())
             .unwrap();
-        let blocked = app.oneshot(hostile_origin).await.unwrap();
+        let blocked = app.clone().oneshot(hostile_origin).await.unwrap();
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        // MCP loopback auth: fails closed without loopback ConnectInfo.
+        let no_peer = Request::builder()
+            .method(Method::GET)
+            .uri("/api/notes")
+            .header(header::HOST, "127.0.0.1:8123")
+            .header("x-markdoc-mcp-user", "1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(no_peer).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // MCP loopback auth: works with loopback ConnectInfo when mcp_enabled is true (default).
+        let mut mcp_notes = Request::builder()
+            .method(Method::GET)
+            .uri("/api/notes")
+            .header(header::HOST, "127.0.0.1:8123")
+            .header("x-markdoc-mcp-user", "1")
+            .body(Body::empty())
+            .unwrap();
+        mcp_notes
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        assert_eq!(
+            app.clone().oneshot(mcp_notes).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Skills API allowlist + traversal check.
+        let skills = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/skills", "", Some(&cookie)))
+            .await
+            .unwrap();
+        assert_eq!(skills.status(), StatusCode::OK);
+        assert_eq!(json(skills).await["skills"][0]["id"], "markdoc-notes");
+        let bad_skill = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/skills/..%2F..%2Fmain.py",
+                "",
+                Some(&cookie),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_skill.status(), StatusCode::NOT_FOUND);
+
+        // Disabling mcp_enabled rejects MCP immediately while cookie auth continues working.
+        let disable_mcp = app
+            .clone()
+            .oneshot(request(
+                Method::PUT,
+                "/api/settings",
+                r#"{"settings":{"mcp_enabled":false}}"#,
+                Some(&cookie),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(disable_mcp.status(), StatusCode::OK);
+        assert_eq!(json(disable_mcp).await["settings"]["mcp_enabled"], false);
+
+        let mut mcp_blocked = Request::builder()
+            .method(Method::GET)
+            .uri("/api/notes")
+            .header(header::HOST, "127.0.0.1:8123")
+            .header("x-markdoc-mcp-user", "1")
+            .body(Body::empty())
+            .unwrap();
+        mcp_blocked
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        assert_eq!(
+            app.clone().oneshot(mcp_blocked).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let cookie_still_ok = app
+            .oneshot(request(Method::GET, "/api/notes", "", Some(&cookie)))
+            .await
+            .unwrap();
+        assert_eq!(cookie_still_ok.status(), StatusCode::OK);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mdtodocx-desktop"
-version = "2.0.0"
+version = "2.1.0"
 description = "MarkDoc desktop application"
 authors = ["MarkDoc"]
 edition = "2021"
@@ -25,6 +25,10 @@ tokio = { version = "1", features = ["full"] }
 tempfile = "3"
 tower-http = { version = "0.6", features = ["fs"] }
 wait-timeout = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
 
 [dev-dependencies]
 http-body-util = "0.1"

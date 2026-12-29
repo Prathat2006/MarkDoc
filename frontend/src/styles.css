@@ -304,30 +304,40 @@ body {
 }
 
 .doc-info label {
+  display: block;
   font: 10px 'DM Mono';
   color: #7a8784;
   letter-spacing: 1px;
+}
+
+.doc-name-field {
   position: relative;
+  display: flex;
+  align-items: baseline;
+  border-bottom: 1px solid #9caaa5;
 }
 
 .doc-info input {
   display: block;
+  flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
   border: 0;
-  border-bottom: 1px solid #9caaa5;
   background: transparent;
-  padding: 10px 43px 9px 0;
+  padding: 10px 6px 9px 0;
   font: 500 16px 'DM Sans';
   color: #26312f;
   outline: 0;
 }
 
 .doc-info small {
-  position: absolute;
-  right: 0;
-  bottom: 10px;
+  flex: 0 0 auto;
+  position: static;
+  padding-bottom: 9px;
   color: #a2aaa7;
   font: 12px 'DM Mono';
+  letter-spacing: 0;
+  user-select: none;
 }
 
 .doc-info p {
@@ -539,6 +549,17 @@ body {
   height: 8px;
   border-radius: 50%;
   margin-right: 9px;
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.dot.status-light.is-saved {
+  background: #3aa76d;
+  box-shadow: 0 0 0 3px rgba(58, 167, 109, 0.2);
+}
+
+.dot.status-light.is-unsaved {
+  background: #df4f4f;
+  box-shadow: 0 0 0 3px rgba(223, 79, 79, 0.22);
 }
 
 .blue {
@@ -1554,6 +1575,10 @@ footer {
 }
 
 :root[data-theme='dark'] .doc-info input {
+  border-color: #62736b;
+}
+
+:root[data-theme='dark'] .doc-name-field {
   border-color: #62736b;
 }
 
@@ -4729,22 +4754,27 @@ footer {
 
 .settings-style-list {
   display: grid;
-  gap: 3px;
+  gap: 4px;
 }
 
 .settings-style-option {
-  min-height: 32px;
+  width: 100%;
+  min-height: 36px;
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 3px 7px;
-  border-radius: 7px;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 8px;
+  border: 1px solid #e4ece7;
+  border-radius: 8px;
+  background: #fff;
   color: #41594f;
   font-size: 11px;
 }
 
 .settings-style-option:hover {
   background: #edf3ef;
+  border-color: #d2e0d7;
 }
 
 .settings-style-option input,
@@ -4752,30 +4782,28 @@ footer {
   accent-color: #28735b;
 }
 
-.settings-style-option>span:nth-of-type(1) {
-  flex: 1;
-}
-
-.settings-style-option>small {
-  color: #85948c;
-  font: 9px 'DM Mono';
-}
-
 .settings-order-buttons {
-  display: flex;
-  gap: 2px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .settings-order-buttons button {
-  width: 25px;
-  height: 25px;
+  width: 26px;
+  height: 26px;
   display: grid;
   place-items: center;
   border: 1px solid #dbe5de;
-  border-radius: 5px;
-  background: #fff;
+  border-radius: 6px;
+  background: #f8fbf9;
   color: #50695d;
   cursor: pointer;
+}
+
+.settings-order-buttons button:hover:not(:disabled) {
+  background: #e9f2ec;
+  border-color: #b7ccbe;
 }
 
 .settings-order-buttons button:disabled {
@@ -4923,13 +4951,19 @@ footer {
   color: #dce6e1;
 }
 
-:root[data-theme='dark'] .settings-style-option,
+:root[data-theme='dark'] .settings-style-option {
+  background: #1e2824;
+  border-color: #31423a;
+  color: #c5d5cc;
+}
+
 :root[data-theme='dark'] .settings-toggle {
   color: #c5d5cc;
 }
 
 :root[data-theme='dark'] .settings-style-option:hover {
   background: #263832;
+  border-color: #466052;
 }
 
 :root[data-theme='dark'] .settings-field {
@@ -4994,7 +5028,7 @@ footer {
 
 .settings-style-option>label {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -5002,7 +5036,232 @@ footer {
 }
 
 .settings-style-option>label span {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-style-option>label small {
+  flex: 0 0 auto;
+  color: #7c8d84;
+  font: 10px 'DM Mono';
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-mcp-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.settings-mcp-meta > div {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid #dde7e0;
+  border-radius: 8px;
+  background: #f4f8f5;
+}
+
+.settings-mcp-meta span {
+  color: #73857c;
+  font: 9px 'DM Mono';
+  letter-spacing: 0.05em;
+}
+
+.settings-mcp-meta code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #234639;
+  font: 11px 'DM Mono';
+}
+
+.settings-mcp-snippet-box {
+  margin-top: 12px;
+  overflow: hidden;
+  border: 1px solid #d5e0d8;
+  border-radius: 9px;
+  background: #f7faf8;
+}
+
+.settings-mcp-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid #dde6e0;
+  background: #edf3ef;
+}
+
+.settings-mcp-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.settings-mcp-tab,
+.settings-mcp-copy,
+.settings-mcp-skill-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 9px;
+  border: 1px solid #d0ddd4;
+  border-radius: 6px;
+  background: #fff;
+  color: #35584a;
+  font: 600 10px 'DM Sans';
+  cursor: pointer;
+}
+
+.settings-mcp-tab.is-active {
+  border-color: #1d5949;
+  background: #1d5949;
+  color: #fff;
+}
+
+.settings-mcp-copy svg,
+.settings-mcp-skill-actions svg {
+  width: 14px;
+  height: 14px;
+}
+
+.settings-mcp-code {
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  color: #243830;
+  font: 10.5px/1.55 'DM Mono';
+}
+
+.settings-mcp-skills {
+  margin-top: 14px;
+  display: grid;
+  gap: 8px;
+}
+
+.settings-mcp-skills > strong {
+  color: #355145;
+  font-size: 11px;
+}
+
+.settings-mcp-skill-list {
+  display: grid;
+  gap: 8px;
+}
+
+.settings-mcp-skill-row {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #dde7e0;
+  border-radius: 9px;
+  background: #f9fbfa;
+}
+
+.settings-mcp-skill-info {
+  display: grid;
+  gap: 3px;
+}
+
+.settings-mcp-skill-info strong {
+  color: #244538;
+  font: 600 11px 'DM Mono';
+}
+
+.settings-mcp-skill-info small {
+  color: #74857c;
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.settings-mcp-skill-status {
+  font: 10px 'DM Mono';
+  overflow-wrap: anywhere;
+}
+
+.settings-mcp-skill-status.is-ok {
+  color: #2a784e;
+}
+
+.settings-mcp-skill-status.is-error {
+  color: #b44d3c;
+}
+
+.settings-mcp-skill-status.is-busy {
+  color: #8c6d3e;
+}
+
+.settings-mcp-skill-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-mcp-install-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.settings-mcp-skill-actions button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+:root[data-theme='dark'] .settings-mcp-meta > div,
+:root[data-theme='dark'] .settings-mcp-skill-row,
+:root[data-theme='dark'] .settings-mcp-snippet-box {
+  border-color: #36473f;
+  background: #1d2723;
+}
+
+:root[data-theme='dark'] .settings-mcp-snippet-head {
+  border-color: #36473f;
+  background: #23302b;
+}
+
+:root[data-theme='dark'] .settings-mcp-meta code,
+:root[data-theme='dark'] .settings-mcp-code,
+:root[data-theme='dark'] .settings-mcp-skills > strong,
+:root[data-theme='dark'] .settings-mcp-skill-info strong {
+  color: #d6e4dc;
+}
+
+:root[data-theme='dark'] .settings-mcp-tab,
+:root[data-theme='dark'] .settings-mcp-copy,
+:root[data-theme='dark'] .settings-mcp-skill-actions button {
+  border-color: #40544a;
+  background: #24332d;
+  color: #cce0d4;
+}
+
+:root[data-theme='dark'] .settings-mcp-tab.is-active {
+  border-color: #397060;
+  background: #397060;
+  color: #fff;
+}
+
+:root[data-theme='dark'] .settings-mcp-skill-status.is-ok {
+  color: #7cc99b;
+}
+
+:root[data-theme='dark'] .settings-mcp-skill-status.is-error {
+  color: #e89c8d;
+}
+
+@media (max-width: 600px) {
+  .settings-mcp-meta {
+    grid-template-columns: 1fr;
+  }
 }
 
 .session-reconnect-notice {

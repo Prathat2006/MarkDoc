@@ -171,16 +171,35 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (event) => {
-      if (!user) return
       const command = event.metaKey || event.ctrlKey
       const key = event.key.toLowerCase()
+      if (command && key === 'j') { event.preventDefault(); event.stopPropagation(); return }
+      if (command && (key === 'f' || key === 'h' || key === 'g')) {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!user) return
+        if (key === 'f') { find.openFind(false); return }
+        if (key === 'h') { find.openFind(true); return }
+        if (key === 'g') {
+          if (find.findOpen) find.selectFindMatch(find.activeMatch + (event.shiftKey ? -1 : 1))
+          else find.openFind(false)
+          return
+        }
+      }
+      if (event.key === 'F3') {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!user) return
+        if (find.findOpen) find.selectFindMatch(find.activeMatch + (event.shiftKey ? -1 : 1))
+        else find.openFind(false)
+        return
+      }
+      if (!user) return
       const target = event.target
       const editorFocused = target === editorRef.current
       if (command && key === 's') { event.preventDefault(); saveNote(); return }
       if (command && key === 'n') { event.preventDefault(); requestDocumentChange(newDocument); return }
       if (command && key === 'e') { event.preventDefault(); exportDoc(); return }
-      if (command && key === 'f') { event.preventDefault(); find.openFind(false); return }
-      if (command && key === 'h') { event.preventDefault(); find.openFind(true); return }
       if (command && key === 'enter') { event.preventDefault(); exportDoc(); return }
       if (command && key === 'q') {
         event.preventDefault()
@@ -202,9 +221,9 @@ export default function App() {
         else { setMaximized(false); setPreviewFocus(false) }
       }
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [markdown, filename, noteId, find.findOpen, confirmAction, user, previewFocus])
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [markdown, filename, noteId, find.findOpen, find.activeMatch, find.findMatches, confirmAction, user, previewFocus])
 
   function updateMarkdown(next) {
     markdownRef.current = next
@@ -730,7 +749,7 @@ export default function App() {
       )}
       {preferences.equation_studio_enabled && eqOpen && <EquationHelper onInsert={insertEq} onClose={() => setEqOpen(false)} />}
       {preferences.equation_studio_enabled && !eqOpen && <button className="eq-fab" onClick={() => setEqOpen(true)} title="Open Equation Studio">∑ fx</button>}
-      {settingsOpen && <SettingsDialog preferences={preferences} referenceStyles={referenceStyles} darkMode={darkMode} onToggleTheme={toggleTheme} onUploadReferenceStyle={uploadReferenceStyle} onRenameReferenceStyle={renameReferenceStyle} onDeleteReferenceStyle={deleteReferenceStyle} onCancel={() => setSettingsOpen(false)} onSave={savePreferences} />}
+      {settingsOpen && <SettingsDialog userId={user?.id} preferences={preferences} referenceStyles={referenceStyles} darkMode={darkMode} onToggleTheme={toggleTheme} onUploadReferenceStyle={uploadReferenceStyle} onRenameReferenceStyle={renameReferenceStyle} onDeleteReferenceStyle={deleteReferenceStyle} onCancel={() => setSettingsOpen(false)} onSave={savePreferences} />}
       {/* <Footer /> */}
     </main>
   )

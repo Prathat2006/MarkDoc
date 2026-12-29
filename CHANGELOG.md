@@ -2,6 +2,35 @@
 
 All notable changes to MarkDoc are documented here. Releases use the `vMAJOR.MINOR.PATCH` Git tag format. GitHub Release pages are the canonical place to download desktop installers.
 
+## [2.1.0] - 2026-12-29
+
+### Added
+
+- Standalone stdio MCP server (`mcp-server/server.py`) exposing notes, folders, search, targeted edits (`replace_in_note`, `append_to_note`), DOCX export, reference style listing, and `server_status` diagnostics over the existing REST API.
+- Loopback-only, tokenless MCP authentication (`X-MarkDoc-MCP-User`) guarded by client IP, `Host`, and `Origin` checks, controlled by a new `mcp_enabled` setting (enabled by default) in both the Python and Rust backends.
+- Bundled agent skills (`markdoc-notes` and `markdoc-export`) served via `GET /api/skills` and `GET /api/skills/{id}`, with Download everywhere and one-click Install for Claude, OpenCode, and Codex in the desktop app.
+- An **Agent access (MCP)** section in Settings with the enable/disable toggle, `MARKDOC_API_URL` and `MARKDOC_USER_ID` readout, copyable Claude Code / OpenCode / Codex snippets, and skill Download/Install controls.
+- Capture-phase handling for `Ctrl+F`, `Ctrl+H`, `Ctrl+G`, `F3`, and `Ctrl+J`, plus WebView2 `SetAreBrowserAcceleratorKeysEnabled(false)` on Windows so only MarkDoc's custom Find & Replace dialog opens and `Ctrl+J` is disabled.
+
+### Improved
+
+- Folders now sort recursively by the most recent note activity (`last_opened_at` / `updated_at`), so opening a note promotes its folder and ancestor folders to the top.
+- The status dot beside **Markdown** now acts as a saved-state indicator (green when saved, red when unsaved or saving/errored).
+- Quick reference style rows in Settings now keep the rank badge and reorder buttons neatly aligned on the right edge.
+- Export dependency setup now runs all four installers (Pandoc, MiKTeX, Graphviz, Mermaid) independently with retries, dynamic MiKTeX SHA-256 lookup, fast downloads (`$ProgressPreference = 'SilentlyContinue'`), reusable system browser detection, app-local `node.exe` on `PATH` during npm install, explicit `puppeteer@^25.0.0`, `chrome-headless-shell.exe` discovery, and fallback to `%APPDATA%\com.markdoc.desktop\tools` when the install directory is not writable.
+
+### Fixed
+
+- Fixed `.docx` appearing above the **Document Name** label instead of inline with the filename input.
+- Removed the duplicate **Outline** button from the editor toolbar, keeping a single **Outline** button in the preview toolbar.
+- Replaced the inline note `•••` menu with a viewport-clamped portal popover matching the folder menu, fixing clipping and horizontal scrollbar overflow in the sidebar.
+- Fixed the WiX MSI/NSIS trailing-backslash quote-escaping bug (`-InstallRoot "[INSTALLDIR]."`) that caused `install-dependencies.ps1` to fail silently before writing a log on clean machines.
+
+### Release assets
+
+- `MarkDoc_2.1.0_x64-setup.exe` — NSIS installer.
+- `MarkDoc_2.1.0_x64_en-US.msi` — Windows Installer package.
+
 ## [2.0.0] - 2026-12-09
 
 ### Added

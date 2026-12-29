@@ -9,6 +9,10 @@ function dateLabel(value) {
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 }
 
+function noteTimestamp(note) {
+  return note.last_opened_at || note.updated_at || note.created_at || ''
+}
+
 export default function NotesSidebar({
   notes, folders, activeNoteId, collapsed, onToggleCollapsed, onNew, onOpen, onDelete,
   onToggleStar, onMoveNote, onCreateFolder, onRenameFolder, onMoveFolder, onDeleteFolder,
@@ -18,9 +22,11 @@ export default function NotesSidebar({
   const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState(() => new Set())
   const [folderMenu, setFolderMenu] = useState(null)
+  const [noteMenu, setNoteMenu] = useState(null)
   const [accountSection, setAccountSection] = useState(null)
   const [dropTarget, setDropTarget] = useState(null)
   const folderMenuRef = useRef(null)
+  const noteMenuRef = useRef(null)
   const noteDragRef = useRef(null)
   const suppressNoteClickRef = useRef(false)
   const initializedFolders = useRef(false)
@@ -92,11 +98,20 @@ export default function NotesSidebar({
   }, [folders])
 
   useEffect(() => {
-    if (!folderMenu) return undefined
+    if (!folderMenu && !noteMenu) return undefined
     const dismiss = event => {
-      if (event.type === 'keydown' && event.key === 'Escape') setFolderMenu(null)
-      if (event.type === 'mousedown' && !folderMenuRef.current?.contains(event.target)) setFolderMenu(null)
-      if (event.type === 'scroll' || event.type === 'resize') setFolderMenu(null)
+      if (event.type === 'keydown' && event.key === 'Escape') {
+        setFolderMenu(null)
+        setNoteMenu(null)
+      }
+      if (event.type === 'mousedown') {
+        if (folderMenu && !folderMenuRef.current?.contains(event.target)) setFolderMenu(null)
+        if (noteMenu && !noteMenuRef.current?.contains(event.target)) setNoteMenu(null)
+      }
+      if (event.type === 'scroll' || event.type === 'resize') {
+        setFolderMenu(null)
+        setNoteMenu(null)
+      }
     }
     document.addEventListener('mousedown', dismiss)
     document.addEventListener('keydown', dismiss)
@@ -108,13 +123,35 @@ export default function NotesSidebar({
       document.removeEventListener('scroll', dismiss, true)
       window.removeEventListener('resize', dismiss)
     }
-  }, [folderMenu])
+  }, [folderMenu, noteMenu])
 
   const tree = useMemo(() => {
-    const makeTree = (parentId = null) => folders.filter(item => (item.parent_id ?? null) === parentId)
-      .map(item => ({ ...item, children: makeTree(item.id) }))
+    const directLatest = new Map()
+    for (const note of notes) {
+      if (note.folder_id == null) continue
+      const key = Number(note.folder_id)
+      const ts = noteTimestamp(note)
+      if (!directLatest.has(key) || ts > directLatest.get(key)) {
+        directLatest.set(key, ts)
+      }
+    }
+    const makeTree = (parentId = null) => folders
+      .filter(item => (item.parent_id ?? null) === parentId)
+      .map(item => {
+        const children = makeTree(item.id)
+        let latestActivity = directLatest.get(Number(item.id)) || ''
+        for (const child of children) {
+          if (child.latestActivity > latestActivity) latestActivity = child.latestActivity
+        }
+        return { ...item, children, latestActivity }
+      })
+      .sort((a, b) => {
+        const cmp = b.latestActivity.localeCompare(a.latestActivity)
+        if (cmp !== 0) return cmp
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      })
     return makeTree()
-  }, [folders])
+  }, [folders, notes])
 
   const visibleNotes = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase()
@@ -128,6 +165,7 @@ export default function NotesSidebar({
 
   function openFolderMenu(event, folder) {
     event.stopPropagation()
+    setNoteMenu(null)
     const rect = event.currentTarget.getBoundingClientRect()
     const width = Math.min(220, window.innerWidth - 20)
     const estimatedHeight = 236
@@ -135,6 +173,18 @@ export default function NotesSidebar({
     const below = rect.bottom + 6
     const top = below + estimatedHeight <= window.innerHeight - 10 ? below : Math.max(10, rect.top - estimatedHeight - 6)
     setFolderMenu({ folder, top, left })
+  }
+
+  function openNoteMenu(event, note) {
+    event.stopPropagation()
+    setFolderMenu(null)
+    const rect = event.currentTarget.getBoundingClientRect()
+    const width = Math.min(220, window.innerWidth - 20)
+    const estimatedHeight = 148
+    const left = Math.max(10, Math.min(rect.right - width, window.innerWidth - width - 10))
+    const below = rect.bottom + 6
+    const top = below + estimatedHeight <= window.innerHeight - 10 ? below : Math.max(10, rect.top - estimatedHeight - 6)
+    setNoteMenu(current => current?.noteId === note.id ? null : { noteId: note.id, top, left })
   }
 
   function folderLabel(folderId) {
@@ -172,10 +222,7 @@ export default function NotesSidebar({
         <strong>{item.title}</strong><small>{dateLabel(item.updated_at)}</small>
       </button>
       <button className={`note-star ${item.starred ? 'is-starred' : ''}`} onClick={() => onToggleStar(item)} title={item.starred ? 'Remove from starred' : 'Add to starred'} aria-label={item.starred ? `Unstar ${item.title}` : `Star ${item.title}`}>{item.starred ? '★' : '☆'}</button>
-      <details className="note-actions"><summary aria-label={`More actions for ${item.title}`}>•••</summary><div className="note-menu">
-        <label>Move to<select value={item.folder_id ?? ''} onChange={event => { onMoveNote(item, event.target.value ? Number(event.target.value) : null); event.currentTarget.closest('details').open = false }}><option value="">General</option>{folders.map(folder => <option key={folder.id} value={folder.id}>{folderLabel(folder.id)}</option>)}</select></label>
-        <button className="danger-action" onClick={event => { event.currentTarget.closest('details').open = false; onDelete(event, item.id) }}>Delete note</button>
-      </div></details>
+      <button className="folder-menu-trigger note-menu-trigger" onClick={event => openNoteMenu(event, item)} aria-label={`More actions for ${item.title}`} aria-haspopup="menu" aria-expanded={noteMenu?.noteId === item.id}>•••</button>
     </div>
   }
 
@@ -213,6 +260,8 @@ export default function NotesSidebar({
     if (collapsed) onToggleCollapsed()
     setAccountSection(current => current === section ? null : section)
   }
+
+  const activeMenuNote = noteMenu ? notes.find(item => Number(item.id) === Number(noteMenu.noteId)) : null
 
   return <>
     <aside className={`sidebar-combined ${collapsed ? 'is-collapsed' : 'is-expanded'}`}>
@@ -274,6 +323,22 @@ export default function NotesSidebar({
         </select></label>
         <div className="folder-menu-divider" />
         <button className="danger-action" role="menuitem" onClick={() => { const folder = folderMenu.folder; setFolderMenu(null); onDeleteFolder(folder) }}>Delete folder…</button>
+      </div>, document.body
+    )}
+    {noteMenu && activeMenuNote && createPortal(
+      <div className="folder-menu-popover note-menu-popover" ref={noteMenuRef} role="menu" style={{ top: noteMenu.top, left: noteMenu.left }}>
+        <div className="folder-menu-title"><MdOutlineDescription aria-hidden="true" /><span>{activeMenuNote.title}</span></div>
+        <label>Move to<select value={activeMenuNote.folder_id ?? ''} onChange={event => {
+          const targetFolder = event.target.value ? Number(event.target.value) : null
+          setNoteMenu(null)
+          onMoveNote(activeMenuNote, targetFolder)
+        }}><option value="">General</option>{folders.map(folder => <option key={folder.id} value={folder.id}>{folderLabel(folder.id)}</option>)}</select></label>
+        <div className="folder-menu-divider" />
+        <button className="danger-action" role="menuitem" onClick={event => {
+          const targetId = activeMenuNote.id
+          setNoteMenu(null)
+          onDelete(event, targetId)
+        }}>Delete note</button>
       </div>, document.body
     )}
   </>

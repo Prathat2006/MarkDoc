@@ -37,6 +37,16 @@ export default function FindPopup({ find }) {
     }
   }
 
+  function handleReplaceKeyDown(event) {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      if (findMatches.length) replaceCurrentMatch()
+    }
+    if (event.key === 'Escape') {
+      closeFind()
+    }
+  }
+
   return (
     <section className={`find-popup${replaceOpen ? ' is-replace' : ''}`} role="dialog" aria-label={replaceOpen ? 'Find and replace' : 'Find in document'}>
       <div className="find-popup-top">
@@ -62,7 +72,7 @@ export default function FindPopup({ find }) {
       </div>
       {replaceOpen && (
         <div className="find-popup-replace">
-          <input className="find-popup-input" aria-label="Replace with" placeholder="Replace with" value={replaceValue} onChange={event => setReplaceValue(event.target.value)} />
+          <input className="find-popup-input" aria-label="Replace with" placeholder="Replace with" value={replaceValue} onChange={event => setReplaceValue(event.target.value)} onKeyDown={handleReplaceKeyDown} />
           <button type="button" onClick={replaceCurrentMatch} disabled={!findMatches.length}>Replace</button>
           <button type="button" onClick={replaceAllMatches} disabled={!findMatches.length}>All</button>
         </div>

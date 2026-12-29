@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
     <Fragment>
+        <!-- Append \. so WiX's trailing backslash on [INSTALLDIR] cannot escape the closing quote. -->
         <CustomAction
             Id="SetMarkDocDependencySetup"
             Property="RunMarkDocDependencySetup"
-            Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]install-dependencies.ps1&quot; -InstallRoot &quot;[INSTALLDIR]&quot;"
+            Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]install-dependencies.ps1&quot; -InstallRoot &quot;[INSTALLDIR].&quot;"
             Execute="immediate" />
 
         <CustomAction

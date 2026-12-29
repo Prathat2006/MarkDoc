@@ -10,6 +10,7 @@ export const DEFAULT_PREFERENCES = {
   autosave_enabled: false,
   autosave_interval_seconds: 10,
   layout_mode: 'auto',
+  mcp_enabled: true,
 }
 
 const preferenceCacheKey = userId => `mdtodocx-preferences-${userId}`
@@ -26,7 +27,7 @@ function normalizePreferences(value = {}) {
   const interval = Number.parseInt(preferences.autosave_interval_seconds, 10)
   preferences.autosave_interval_seconds = Number.isFinite(interval) ? Math.max(5, Math.min(interval, 3600)) : 10
   if (!['auto', 'one', 'two'].includes(preferences.layout_mode)) preferences.layout_mode = 'auto'
-  for (const key of ['equation_studio_enabled', 'line_numbers_enabled', 'new_note_numbering', 'autosave_enabled']) {
+  for (const key of ['equation_studio_enabled', 'line_numbers_enabled', 'new_note_numbering', 'autosave_enabled', 'mcp_enabled']) {
     preferences[key] = Boolean(preferences[key])
   }
   return preferences

@@ -6,6 +6,7 @@ import re
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import os
 import secrets
@@ -19,6 +20,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pypandoc
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
@@ -34,7 +36,25 @@ OUTPUT_FOLDER = BASE_DIR / ".tmp" / "outputs"
 REFERENCE_DOC = BASE_DIR / "reference.docx"
 REFERENCE_FOLDER = BASE_DIR / "references"
 CUSTOM_REFERENCE_FOLDER = BASE_DIR / ".markdoc-data" / "custom-reference-styles"
+SKILLS_FOLDER = BASE_DIR / "skills"
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
+
+BUNDLED_SKILLS = (
+    {
+        "id": "markdoc-notes",
+        "name": "MarkDoc Notes",
+        "description": "Search before creating, organize folders, edit safely with replace_in_note, and confirm before deleting.",
+        "filename": "SKILL.md",
+    },
+    {
+        "id": "markdoc-export",
+        "name": "MarkDoc Export",
+        "description": "Select reference styles, follow MarkDoc Markdown rules (fenced code, TikZ, HTML tables), and export DOCX cleanly.",
+        "filename": "SKILL.md",
+    },
+)
+BUNDLED_SKILL_MAP = {skill["id"]: skill for skill in BUNDLED_SKILLS}
+MCP_USER_HEADER = "X-MarkDoc-MCP-User"
 
 UPLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
 OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
@@ -44,7 +64,7 @@ SESSION_TTL = 60 * 60 * 24 * 14
 SESSION_MAX_TTL = 60 * 60 * 24 * 90
 COOKIE_SECURE = os.getenv("MDTODOCX_COOKIE_SECURE", "0") == "1"
 REFERENCE_FOLDER.mkdir(parents=True, exist_ok=True)
-app = FastAPI(title="Markdown to DOCX", version="2.0.0")
+app = FastAPI(title="Markdown to DOCX", version="2.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -287,22 +307,96 @@ def _create_session(response: Response, user_id: int) -> None:
     response.set_cookie(SESSION_COOKIE, session_id, max_age=SESSION_TTL, httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/")
 
 
-def current_user(response: Response, session_cookie: str | None = Cookie(default=None, alias=SESSION_COOKIE)):
-    if not session_cookie:
-        raise HTTPException(status_code=401, detail="Please log in")
-    with get_db() as connection:
-        now = int(time.time())
-        row = connection.execute("""
-            SELECT u.*, s.absolute_expires_at FROM sessions s JOIN users u ON u.id = s.user_id
-            WHERE s.id_hash = ? AND s.expires_at > ? AND s.absolute_expires_at > ?
-        """, (_session_hash(session_cookie), now, now)).fetchone()
-    if not row or row["is_blocked"]:
-        raise HTTPException(status_code=401, detail="Session is invalid or the account is blocked")
-    expires_at = min(now + SESSION_TTL, row["absolute_expires_at"])
-    with get_db() as connection:
-        connection.execute("UPDATE sessions SET expires_at = ? WHERE id_hash = ?", (expires_at, _session_hash(session_cookie)))
-    response.set_cookie(SESSION_COOKIE, session_cookie, max_age=max(0, expires_at - now), httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/")
-    return row
+def _is_loopback_ip(host: str | None) -> bool:
+    if not host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_loopback_host_header(host_header: str | None) -> bool:
+    if not host_header:
+        return False
+    try:
+        hostname = urlsplit(f"http://{host_header}").hostname
+    except ValueError:
+        return False
+    return hostname in ("127.0.0.1", "::1", "localhost")
+
+
+def _is_loopback_origin_header(origin_header: str | None) -> bool:
+    if not origin_header:
+        return True
+    try:
+        hostname = urlsplit(origin_header).hostname
+    except ValueError:
+        return False
+    return hostname in ("127.0.0.1", "::1", "localhost")
+
+
+def _user_mcp_enabled(connection: sqlite3.Connection, user_id: int) -> bool:
+    row = connection.execute(
+        "SELECT settings_json FROM user_preferences WHERE user_id = ?", (user_id,)
+    ).fetchone()
+    if not row:
+        return True
+    try:
+        stored = json.loads(row["settings_json"])
+    except (TypeError, json.JSONDecodeError):
+        return True
+    if not isinstance(stored, dict):
+        return True
+    value = stored.get("mcp_enabled", DEFAULT_USER_SETTINGS["mcp_enabled"])
+    return value if isinstance(value, bool) else DEFAULT_USER_SETTINGS["mcp_enabled"]
+
+
+def current_user(
+    request: Request,
+    response: Response,
+    session_cookie: str | None = Cookie(default=None, alias=SESSION_COOKIE),
+):
+    if session_cookie:
+        with get_db() as connection:
+            now = int(time.time())
+            row = connection.execute("""
+                SELECT u.*, s.absolute_expires_at FROM sessions s JOIN users u ON u.id = s.user_id
+                WHERE s.id_hash = ? AND s.expires_at > ? AND s.absolute_expires_at > ?
+            """, (_session_hash(session_cookie), now, now)).fetchone()
+        if not row or row["is_blocked"]:
+            raise HTTPException(status_code=401, detail="Session is invalid or the account is blocked")
+        expires_at = min(now + SESSION_TTL, row["absolute_expires_at"])
+        with get_db() as connection:
+            connection.execute("UPDATE sessions SET expires_at = ? WHERE id_hash = ?", (expires_at, _session_hash(session_cookie)))
+        response.set_cookie(SESSION_COOKIE, session_cookie, max_age=max(0, expires_at - now), httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/")
+        return row
+
+    mcp_user_header = request.headers.get(MCP_USER_HEADER)
+    if mcp_user_header is not None:
+        client_host = request.client.host if request.client else None
+        if (
+            not _is_loopback_ip(client_host)
+            or not _is_loopback_host_header(request.headers.get("host"))
+            or not _is_loopback_origin_header(request.headers.get("origin"))
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Tokenless MCP access is only allowed from loopback clients.",
+            )
+        raw_user_id = mcp_user_header.strip()
+        if not raw_user_id.isdigit() or int(raw_user_id) <= 0:
+            raise HTTPException(status_code=401, detail="Invalid X-MarkDoc-MCP-User header")
+        user_id = int(raw_user_id)
+        with get_db() as connection:
+            row = connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not row or row["is_blocked"]:
+                raise HTTPException(status_code=401, detail="MCP user not found or account is blocked")
+            if not _user_mcp_enabled(connection, user_id):
+                raise HTTPException(status_code=403, detail="MCP access is disabled in Settings")
+        return row
+
+    raise HTTPException(status_code=401, detail="Please log in")
 
 
 def admin_user(user=Depends(current_user)):
@@ -440,6 +534,7 @@ DEFAULT_USER_SETTINGS = {
     "autosave_enabled": False,
     "autosave_interval_seconds": 10,
     "layout_mode": "auto",
+    "mcp_enabled": True,
 }
 
 
@@ -454,7 +549,7 @@ def normalize_user_settings(value: dict, user_id: int | None = None) -> dict:
     ))[:6]
     if not settings["quick_reference_styles"]:
         settings["quick_reference_styles"] = [style for style in ("Default", "Quad", "round") if style in installed][:6]
-    for key in ("equation_studio_enabled", "line_numbers_enabled", "new_note_numbering", "autosave_enabled"):
+    for key in ("equation_studio_enabled", "line_numbers_enabled", "new_note_numbering", "autosave_enabled", "mcp_enabled"):
         if not isinstance(settings.get(key), bool):
             settings[key] = DEFAULT_USER_SETTINGS[key]
     base = settings.get("new_note_base")
@@ -1392,6 +1487,30 @@ def update_user_settings(payload: SettingsRequest, user=Depends(current_user)):
             ON CONFLICT(user_id) DO UPDATE SET settings_json = excluded.settings_json, updated_at = CURRENT_TIMESTAMP""",
             (user["id"], json.dumps(settings, separators=(",", ":"))))
     return {"settings": settings}
+
+
+@app.get("/api/skills")
+def list_skills(_user=Depends(current_user)):
+    skills = []
+    for meta in BUNDLED_SKILLS:
+        skill_path = SKILLS_FOLDER / meta["id"] / "SKILL.md"
+        if skill_path.is_file():
+            skills.append(dict(meta))
+    return {"skills": skills}
+
+
+@app.get("/api/skills/{skill_id}")
+def download_skill(skill_id: str, _user=Depends(current_user)):
+    if skill_id not in BUNDLED_SKILL_MAP:
+        raise HTTPException(status_code=404, detail="Skill not found")
+    skill_path = SKILLS_FOLDER / skill_id / "SKILL.md"
+    if not skill_path.is_file():
+        raise HTTPException(status_code=404, detail="Skill file is missing")
+    return Response(
+        content=skill_path.read_text(encoding="utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{skill_id}-SKILL.md"'},
+    )
 
 
 @app.post("/api/export")

@@ -54,6 +54,10 @@ fn app_tools_roots(tools: &ToolPaths) -> Vec<PathBuf> {
             }
         }
     }
+    let data_tools = tools.data_dir.join("tools");
+    if !roots.contains(&data_tools) {
+        roots.push(data_tools);
+    }
     roots
 }
 
@@ -221,6 +225,37 @@ fn find_app_browser(tool_root: &Path) -> Option<PathBuf> {
                     let browser = version.join("chrome-win64").join("chrome.exe");
                     if browser.is_file() {
                         return Some(browser);
+                    }
+                    let headless = version
+                        .join("chrome-headless-shell-win64")
+                        .join("chrome-headless-shell.exe");
+                    if headless.is_file() {
+                        return Some(headless);
+                    }
+                }
+            }
+        }
+    }
+    let mut headless_directories = vec![tool_root
+        .join("chromium")
+        .join("chrome-headless-shell")
+        .join("win64")];
+    if let Some(cache_dir) = env::var_os("PUPPETEER_CACHE_DIR") {
+        headless_directories.push(
+            PathBuf::from(cache_dir)
+                .join("chrome-headless-shell")
+                .join("win64"),
+        );
+    }
+    for candidate in headless_directories {
+        if candidate.is_dir() {
+            if let Ok(versions) = candidate.read_dir() {
+                for version in versions.flatten().map(|version| version.path()) {
+                    let headless = version
+                        .join("chrome-headless-shell-win64")
+                        .join("chrome-headless-shell.exe");
+                    if headless.is_file() {
+                        return Some(headless);
                     }
                 }
             }

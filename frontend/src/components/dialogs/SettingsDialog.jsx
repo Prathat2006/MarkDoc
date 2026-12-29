@@ -1,8 +1,45 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { MdClose, MdDarkMode, MdDeleteOutline, MdKeyboardArrowDown, MdKeyboardArrowUp, MdLightMode, MdUploadFile } from 'react-icons/md'
+import { invoke } from '@tauri-apps/api/core'
+import { MdCheck, MdClose, MdContentCopy, MdDarkMode, MdDeleteOutline, MdDownload, MdInstallDesktop, MdKeyboardArrowDown, MdKeyboardArrowUp, MdLightMode, MdUploadFile } from 'react-icons/md'
 import { DEFAULT_PREFERENCES } from '../../hooks/usePreferences.js'
 
-export default function SettingsDialog({ preferences, referenceStyles, darkMode, onToggleTheme, onUploadReferenceStyle, onRenameReferenceStyle, onDeleteReferenceStyle, onCancel, onSave }) {
+const isTauriRuntime = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+function buildMcpSnippet(agent, apiUrl, userId) {
+  const uid = String(userId ?? '<MARKDOC_USER_ID>')
+  if (agent === 'opencode') {
+    return JSON.stringify({
+      mcp: {
+        markdoc: {
+          type: 'local',
+          command: ['uv', '--directory', '<PATH_TO_MCP_SERVER>', 'run', 'server.py'],
+          enabled: true,
+          environment: {
+            MARKDOC_API_URL: apiUrl,
+            MARKDOC_USER_ID: uid,
+          },
+        },
+      },
+    }, null, 2)
+  }
+  if (agent === 'codex') {
+    return `[mcp_servers.markdoc]\ncommand = "uv"\nargs = ["--directory", "<PATH_TO_MCP_SERVER>", "run", "server.py"]\n\n[mcp_servers.markdoc.env]\nMARKDOC_API_URL = "${apiUrl}"\nMARKDOC_USER_ID = "${uid}"`
+  }
+  return JSON.stringify({
+    mcpServers: {
+      markdoc: {
+        command: 'uv',
+        args: ['--directory', '<PATH_TO_MCP_SERVER>', 'run', 'server.py'],
+        env: {
+          MARKDOC_API_URL: apiUrl,
+          MARKDOC_USER_ID: uid,
+        },
+      },
+    },
+  }, null, 2)
+}
+
+export default function SettingsDialog({ userId, preferences, referenceStyles, darkMode, onToggleTheme, onUploadReferenceStyle, onRenameReferenceStyle, onDeleteReferenceStyle, onCancel, onSave }) {
   const [draft, setDraft] = useState(() => ({ ...DEFAULT_PREFERENCES, ...preferences }))
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -11,10 +48,66 @@ export default function SettingsDialog({ preferences, referenceStyles, darkMode,
   const [templateNames, setTemplateNames] = useState({})
   const [templateBusy, setTemplateBusy] = useState('')
   const [deleteTemplateId, setDeleteTemplateId] = useState(null)
+  const [mcpAgent, setMcpAgent] = useState('claude')
+  const [copiedSnippet, setCopiedSnippet] = useState(false)
+  const [skills, setSkills] = useState([])
+  const [skillStatus, setSkillStatus] = useState({})
   const templateFileRef = useRef(null)
+  const desktopApp = isTauriRuntime()
+  const apiUrl = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8000'
+  const mcpSnippet = useMemo(() => buildMcpSnippet(mcpAgent, apiUrl, userId), [mcpAgent, apiUrl, userId])
   const styles = useMemo(() => referenceStyles.map(style => ({ id: style.id, name: style.name })), [referenceStyles])
   const customStyles = useMemo(() => referenceStyles.filter(style => style.custom), [referenceStyles])
   const selectedStyles = draft.quick_reference_styles.filter(id => styles.some(style => style.id === id))
+
+  useEffect(() => {
+    let active = true
+    fetch('/api/skills')
+      .then(response => response.ok ? response.json() : null)
+      .then(data => { if (active && Array.isArray(data?.skills)) setSkills(data.skills) })
+      .catch(() => {})
+    return () => { active = false }
+  }, [])
+
+  async function copySnippet() {
+    try {
+      await navigator.clipboard.writeText(mcpSnippet)
+      setCopiedSnippet(true)
+      window.setTimeout(() => setCopiedSnippet(false), 1800)
+    } catch {
+      setError('Could not copy configuration snippet to clipboard.')
+    }
+  }
+
+  async function downloadSkill(skill) {
+    setSkillStatus(previous => ({ ...previous, [skill.id]: { kind: 'busy', message: 'Downloading…' } }))
+    try {
+      const response = await fetch(`/api/skills/${encodeURIComponent(skill.id)}`)
+      if (!response.ok) throw new Error('Could not download skill file.')
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = `${skill.id}-SKILL.md`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      URL.revokeObjectURL(url)
+      setSkillStatus(previous => ({ ...previous, [skill.id]: { kind: 'ok', message: `Downloaded ${skill.id}-SKILL.md` } }))
+    } catch (downloadError) {
+      setSkillStatus(previous => ({ ...previous, [skill.id]: { kind: 'error', message: downloadError.message } }))
+    }
+  }
+
+  async function installSkill(skill, agent) {
+    setSkillStatus(previous => ({ ...previous, [skill.id]: { kind: 'busy', message: `Installing for ${agent}…` } }))
+    try {
+      const installedPath = await invoke('install_skill', { skillId: skill.id, agent })
+      setSkillStatus(previous => ({ ...previous, [skill.id]: { kind: 'ok', message: `Installed to ${installedPath}` } }))
+    } catch (installError) {
+      setSkillStatus(previous => ({ ...previous, [skill.id]: { kind: 'error', message: String(installError) } }))
+    }
+  }
 
   useEffect(() => {
     const closeOnEscape = event => { if (event.key === 'Escape' && !saving) onCancel() }
@@ -186,6 +279,78 @@ export default function SettingsDialog({ preferences, referenceStyles, darkMode,
           <h3>Autosave</h3>
           <label className="settings-toggle"><input type="checkbox" checked={draft.autosave_enabled} onChange={event => update('autosave_enabled', event.target.checked)} /><span><strong>Enable autosave</strong><small>Autosave starts only after a note has been manually saved once.</small></span></label>
           <label className="settings-field settings-interval">Save every (seconds)<input type="number" min="5" max="3600" step="1" value={draft.autosave_interval_seconds} disabled={!draft.autosave_enabled} onChange={event => update('autosave_interval_seconds', event.target.value)} /></label>
+        </section>
+
+        <section className="settings-section settings-mcp-section">
+          <h3>Agent access (MCP)</h3>
+          <p>Let local coding agents (Claude Code, OpenCode, Codex) read, edit, organize, and export your notes over loopback. Turning this off immediately rejects MCP requests.</p>
+          <label className="settings-toggle">
+            <input type="checkbox" checked={draft.mcp_enabled} onChange={event => update('mcp_enabled', event.target.checked)} />
+            <span>
+              <strong>Enable MCP access</strong>
+              <small>Loopback-only without a token. Browser cookie sessions continue to work independently.</small>
+            </span>
+          </label>
+          <div className="settings-mcp-meta">
+            <div><span>MARKDOC_API_URL</span><code>{apiUrl}</code></div>
+            <div><span>MARKDOC_USER_ID</span><code>{userId ?? '—'}</code></div>
+          </div>
+          <div className="settings-mcp-snippet-box">
+            <div className="settings-mcp-snippet-head">
+              <div className="settings-mcp-tabs" role="tablist" aria-label="Agent configuration format">
+                {[['claude', 'Claude Code'], ['opencode', 'OpenCode'], ['codex', 'Codex']].map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={mcpAgent === id}
+                    className={`settings-mcp-tab${mcpAgent === id ? ' is-active' : ''}`}
+                    onClick={() => { setMcpAgent(id); setCopiedSnippet(false) }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <button type="button" className="settings-mcp-copy" onClick={copySnippet}>
+                {copiedSnippet ? <MdCheck aria-hidden="true" /> : <MdContentCopy aria-hidden="true" />}
+                {copiedSnippet ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <pre className="settings-mcp-code"><code>{mcpSnippet}</code></pre>
+          </div>
+          {skills.length > 0 && (
+            <div className="settings-mcp-skills">
+              <strong>Agent skills</strong>
+              <div className="settings-mcp-skill-list">
+                {skills.map(skill => {
+                  const status = skillStatus[skill.id]
+                  return (
+                    <div className="settings-mcp-skill-row" key={skill.id}>
+                      <div className="settings-mcp-skill-info">
+                        <strong>{skill.id}</strong>
+                        <small>{skill.description}</small>
+                        {status && <span className={`settings-mcp-skill-status is-${status.kind}`}>{status.message}</span>}
+                      </div>
+                      <div className="settings-mcp-skill-actions">
+                        <button type="button" onClick={() => downloadSkill(skill)} disabled={status?.kind === 'busy'}>
+                          <MdDownload aria-hidden="true" /> Download
+                        </button>
+                        {desktopApp && (
+                          <span className="settings-mcp-install-group">
+                            {[['claude', 'Claude'], ['opencode', 'OpenCode'], ['codex', 'Codex']].map(([agent, label]) => (
+                              <button key={agent} type="button" onClick={() => installSkill(skill, agent)} disabled={status?.kind === 'busy'} title={`Install ${skill.id} for ${label}`}>
+                                <MdInstallDesktop aria-hidden="true" /> {label}
+                              </button>
+                            ))}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
         </section>
       </div>
       <footer className="settings-actions">{error && <p className="settings-save-message" role="alert">{error}</p>}<button type="button" className="secondary" onClick={onCancel} disabled={saving}>Cancel</button><button type="submit" className="settings-save" onClick={submit} disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button></footer>

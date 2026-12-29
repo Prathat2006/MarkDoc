@@ -49,8 +49,6 @@ export default function Workspace({
           saveFeedback={saveFeedback}
           onePane={onePane}
           onShowPreview={onShowPreview}
-          outlineOpen={outlineOpen}
-          onToggleOutline={onToggleOutline}
           scrollToOffsetRef={scrollToOffsetRef}
           onPasteImages={onPasteImages}
           onPasteError={onPasteError}

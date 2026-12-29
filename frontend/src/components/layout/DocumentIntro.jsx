@@ -6,7 +6,7 @@ export default function DocumentIntro({ filename, onFilenameChange, reference, r
         <p className="subtitle">A focused writing space for turning Markdown into beautiful, editable Word documents.</p>
       </div>
       <div className="doc-info">
-        <label>DOCUMENT NAME<input value={filename} onChange={onFilenameChange} /><small>.docx</small></label>
+        <label>DOCUMENT NAME<span className="doc-name-field"><input value={filename} onChange={onFilenameChange} /><small>.docx</small></span></label>
         <div className="doc-row">
           <span className="doc-info-label">REFERENCE STYLE</span>
           <span className="style-row">
